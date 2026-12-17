@@ -92,7 +92,10 @@ Mega Man and its original assets belong to their respective rights holders.
 
 ## Source build
 
-Initialize the pinned engine recursively, then use its shared entry:
+Install stable Rust and Cargo for the pinned compression library. MinGW builds
+require the `x86_64-pc-windows-gnu` Rust target. Players need no Rust installation.
+
+Initialize the pinned engine recursively and run the shared build command.
 
 ```powershell
 git submodule update --init --recursive
