@@ -7,10 +7,11 @@
 #include <unordered_map>
 namespace {
 constexpr int eote_pad=16;              // spare pixels round a layer
+constexpr uint32_t eote_stars=0x803150b4; // the boss introduction: places of its 32 rows of stars, 1/256 pixel
 constexpr uint32_t eote_hero=0x80313ed8;  // Mega Man himself: his drawing part, 0x40 into the object
 struct EoteMark {uint32_t begin,end,object,table;int32_t x,y,camera_x,camera_y;bool hud;unsigned margin0,margin1;};
 struct EotePast {uint64_t step;int32_t x,y;uint32_t table;};
-struct EoteLayerPast {bool valid{};uint32_t map{},tiles{};unsigned mode{};std::array<uint16_t,224> u{},v{};};
+struct EoteLayerPast {bool valid{},stars{};std::array<uint16_t,32> star{};uint32_t map{},tiles{};unsigned mode{};std::array<uint16_t,224> u{},v{};};
 struct EoteState {
     std::vector<EoteMark> marks;
     std::unordered_map<uint32_t,EotePast> past;
@@ -22,7 +23,7 @@ struct EoteState {
     std::vector<EoteQuad> quads;
     EoteScene out{};
     unsigned shelf_x{},shelf_y{},shelf_h{};
-    uint64_t checked{},wrong{},worst{},cuts{},unmatched{},mismatch_camera{},followed{};
+    uint64_t checked{},wrong{},worst{},cuts{},unmatched{},mismatch_camera{},followed{},stars{};
 } eote;
 bool eote_place(unsigned w,unsigned h,unsigned& u,unsigned& v) {
     if(eote.shelf_x+w>EOTE_ATLAS_WIDTH){eote.shelf_x=0;eote.shelf_y+=eote.shelf_h;eote.shelf_h=0;}
@@ -81,6 +82,9 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         }
     }
     eote.follow=follow;eote.whole_x=whole;
+    // A picture without figures has no camera. For its layers that is no new scene.
+    const bool layers_cut=cut || (camera && eote.camera &&
+        (std::abs(int64_t(cx)-eote.camera_x)>eote_pad*256 || std::abs(int64_t(cy)-eote.camera_y)>eote_pad*256));
     if(!camera || !eote.camera || std::abs(int64_t(cx)-eote.camera_x)>eote_pad*256 || std::abs(int64_t(cy)-eote.camera_y)>eote_pad*256) {
         if(camera && eote.camera)++eote.cuts;
         cut=true;
@@ -101,7 +105,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
     const auto clear=r.u16(0x8038b2f8+0x26bc);out.backdrop=eote_rgba(rgb565(clear&0x7fff));
     const auto add_layer=[&](unsigned order)->bool {
         const auto& l=layers[order];auto& past=eote.layers[order];
-        const bool known=!cut && past.valid && past.map==l.map && past.tiles==l.tiles && past.mode==l.mode;
+        const bool known=!layers_cut && past.valid && past.map==l.map && past.tiles==l.tiles && past.mode==l.mode;
         std::array<uint16_t,224> us{},vs{};
         for(unsigned y=0;y<224;++y) {
             auto u=l.u,v=l.v;
@@ -109,6 +113,20 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             else if(l.mode==3){const auto s=r.u32(l.scroll+y*4);u=s&65535;v=s>>16;}
             us[y]=uint16_t(u);vs[y]=uint16_t(v);
         }
+        static FILE* const rows=std::getenv("EOTE_ROWS")?std::fopen(std::getenv("EOTE_ROWS"),"w"):nullptr;
+        if(rows){std::fprintf(rows,"%llu %04x layer %u mode %d u %d v %d size %u %u scroll %08x:",(unsigned long long)eote.step,eote.scene,order,int(l.mode),int(l.u),int(l.v),l.width,l.height,l.scroll);
+            if(l.mode)for(unsigned y=0;y<224;++y)std::fprintf(rows," %d",l.mode==2?vs[y]:us[y]);std::fputc('\n',rows);}
+        // Stars: 16 rows above and 16 below, 3 lines each, every row with its own
+        // speed. The lines get whole pixels; the true places stand in a list.
+        std::array<uint16_t,32> star{};bool stars=eote.scene==0x0401 && l.mode==3 && l.width==256;
+        const auto star_line=[](unsigned n){return (n<16?16u:160u-48u)+n*3;};
+        const auto star_row=[](unsigned y)->int{return y>=16 && y<64?int(y-16)/3:y>=160 && y<208?int(y-160)/3+16:-1;};
+        for(unsigned n=0;stars && n<32;++n) {
+            star[n]=r.u16(eote_stars+n*2);
+            for(unsigned y=star_line(n);y<star_line(n)+3;++y)if((us[y]&255)!=(star[n]>>8))stars=false;
+        }
+        if(stars)++eote.stars;
+        const bool stars_known=known && stars && past.stars;
         const bool lines=l.mode!=0;const int pad_y=lines?0:eote_pad;
         const unsigned w=width+2*eote_pad,h=224+2*pad_y;unsigned au,av;
         if(!eote_place(w,h,au,av))return false;
@@ -159,12 +177,21 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                     quad(0,h,x0,y0,float(dx),float(dy),EOTE_FIXED);
                 }
             } else for(unsigned y=0;y<224;) {
-                const auto way=[&](unsigned n){int d=known?eote_wrap(us[n],past.u[n],l.width):0;return std::abs(d)>eote_pad || finite?0:d;};
-                unsigned end=y+1;const int d=way(y);while(end<224 && way(end)==d)++end;
-                quad(y,end-y,x0,float(8+y),float(d),0,EOTE_FIXED);y=end;
+                // The way of a line in this step, and the part of a pixel it was cut off by, in 1/256.
+                const auto way=[&](unsigned n)->std::array<int,2> {
+                    const int row=stars?star_row(n):-1;
+                    if(row>=0){const int d=stars_known?int16_t(star[unsigned(row)]-past.star[unsigned(row)]):0;
+                        return {std::abs(d)>eote_pad*256?0:d,star[unsigned(row)]&255};}
+                    int d=known?eote_wrap(us[n],past.u[n],l.width):0;
+                    // The shine in the blue band changes to its next drawing, 64 pixels on, while it moves.
+                    if(std::abs(d)>eote_pad && eote.scene==0x0401){d=eote_wrap(unsigned(d),0,64);if(std::abs(d)>2)d=0;}
+                    return {std::abs(d)>eote_pad || finite?0:d*256,0};
+                };
+                unsigned end=y+1;const auto d=way(y);while(end<224 && way(end)==d)++end;
+                quad(y,end-y,x0-float(d[1])/256.f,float(8+y),float(d[0])/256.f,0,EOTE_FIXED);y=end;
             }
         }
-        past.valid=true;past.map=l.map;past.tiles=l.tiles;past.mode=l.mode;past.u=us;past.v=vs;return true;
+        past.valid=true;past.map=l.map;past.tiles=l.tiles;past.mode=l.mode;past.stars=stars;past.star=star;past.u=us;past.v=vs;return true;
     };
     // Sprite pieces in the order of the queue, each with the mark it came from.
     struct Piece {Sprite s;const EoteMark* mark;};
@@ -285,7 +312,7 @@ extern "C" const EoteScene* eote_scene_build(WiiMm9Memory memory,uint32_t width,
     return &eote.out;
 }
 extern "C" void eote_scene_summary(void) {
-    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu\n",
+    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu, stars even %llu\n",
         (unsigned long long)eote.step,(unsigned long long)eote.checked,(unsigned long long)eote.wrong,(unsigned long long)eote.worst,
-        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed);
+        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed,(unsigned long long)eote.stars);
 }
