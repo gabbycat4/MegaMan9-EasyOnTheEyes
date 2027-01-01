@@ -423,3 +423,4 @@ extern "C" int wii_mm9_composite_view_prepare(WiiMm9Memory memory,uint32_t width
     uint8_t* rgba,uint32_t capacity,char* error,uint32_t size) {
     return wii_mm9_composite_present_prepare(memory,width,nullptr,rgba,capacity,error,size);
 }
+#include "../eyes/scene.inc"

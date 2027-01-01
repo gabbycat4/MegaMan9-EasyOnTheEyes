@@ -13,3 +13,23 @@ set(WIILLR_PRODUCT_CATALOG "${WIILLR_MM9_ROOT}/catalog.cmake")
 # program then fails to link. Add the donor's own file once its target exists.
 cmake_language(DEFER CALL target_sources bluewake_dsp_donor PRIVATE
   "${WIILLR_DSP_DONOR_SOURCE}/Source/Core/Common/PcapFile.cpp")
+# Easy on the Eyes: the screen gives the time (eyes/pacing.cpp wraps the
+# engine's timer), and every picture is fetched at the right moment (eyes/gx.c).
+function(eote_game_side)
+  get_target_property(_sources wii_boot SOURCES)
+  foreach(_file IN ITEMS pacing.cpp gx.c)
+    list(FIND _sources src/${_file} _at)
+    if(_at EQUAL -1)
+      message(FATAL_ERROR "Easy on the Eyes: the engine's ${_file} has moved")
+    endif()
+    list(REMOVE_ITEM _sources src/${_file})
+    list(APPEND _sources "${WIILLR_MM9_ROOT}/eyes/${_file}")
+    get_source_file_property(_defines src/${_file} COMPILE_DEFINITIONS)
+    if(_defines)
+      set_property(SOURCE "${WIILLR_MM9_ROOT}/eyes/${_file}" PROPERTY COMPILE_DEFINITIONS "${_defines}")
+    endif()
+  endforeach()
+  set_property(TARGET wii_boot PROPERTY SOURCES "${_sources}")
+  target_include_directories(wii_boot PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+endfunction()
+cmake_language(DEFER CALL eote_game_side)

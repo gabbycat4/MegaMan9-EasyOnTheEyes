@@ -1,4 +1,4 @@
-﻿/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <wiillr/mm9_renderer_hook.h>
 #include <wiillr/mm9_compositor.h>
 #include <wiillr/mm9_screen.h>
@@ -15,6 +15,20 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+#include "../eyes/scene.h"
+/* Easy on the Eyes: eyes/scene.inc builds the step, eyes/glide.cpp shows it. */
+void eote_scene_mark(WiiMm9Memory,u32,u32,u32,u32,int,u32,u32);
+void eote_scene_reset(void);
+const EoteScene* eote_scene_build(WiiMm9Memory,u32,const WiiMm9ViewLayout*,const u8*,int);
+void eote_scene_summary(void);
+void eote_bind_clock(EoteStepWait);
+static EoteSceneSet eote_scene_set;
+static const EoteScene* eote_scene;
+static bool eote_overlay;
+static int eote_check;
 
 #define COMPOSITOR 0x800e7308u
 #define SCREEN 0x800d5e50u
@@ -100,7 +114,7 @@ static bool current_view_width(u32* width) {
     return true;
 }
 static bool prepare_view(CPUState* cpu) {
-    view_ready=false;
+    view_ready=false;eote_scene=NULL;
     char error[192];const WiiMm9Memory memory={cpu,read_memory};
     if(!view_enabled) {
         if(wii_mm9_composite_prepare(memory,prepared,error,sizeof error))return true;
@@ -132,6 +146,7 @@ static bool prepare_view(CPUState* cpu) {
         prepared,view_rgba,view_capacity,error,sizeof error)) {
         fprintf(stderr,"Native MM9 view: %s\n",error);return false;
     }
+    if(eote_scene_set && filtered)eote_scene=eote_scene_build(memory,width,&layout,view_rgba,eote_check);
     view_ready=true;return true;
 }
 #if WIILLR_MM9_FRAME_MODE
@@ -339,7 +354,7 @@ static int sprite_finish(CPUState* cpu) {
 }
 static int sprite_call(CPUState* cpu,u32 physical) {
     if(WIILLR_MM9_RENDERER_MODE<2 || !WIILLR_MM9_FRAME_MODE || owner->title!=0x0001000157523945ull)return 0;
-    if(physical==0xa7764 || physical==0xa77c4) {margin_sprite_count=hud_anchor_count=0;sprite_pending=false;return 0;}
+    if(physical==0xa7764 || physical==0xa77c4) {margin_sprite_count=hud_anchor_count=0;sprite_pending=false;eote_scene_reset();return 0;}
     if(physical==0xe88d8 && sprite_pending) {
         sprite_pending=false;
         const u8* actual=sprite_batch.size?read_memory(cpu,sprite_batch.address,sprite_batch.size):NULL;
@@ -363,13 +378,16 @@ static int sprite_call(CPUState* cpu,u32 physical) {
            r8(cpu,actor+0x14)>2 || input_invalid)return failure(cpu,"HUD meter binding");
         sprite_anchor=-1;++hud_calls;
     }
-    char error[192];
+    char error[192];const u32 eote_from=cpu->gpr[3];
     if(!wii_mm9_sprites_prepare((WiiMm9Memory){cpu,read_memory},cpu->gpr[3],cpu->gpr[4],
         &sprite_batch,error,sizeof error))return failure(cpu,error);
     if(sprite_oracle){sprite_pending=true;return 0;}
     if(sprite_batch.size && !publish(cpu,sprite_batch.address,sprite_batch.packed,sprite_batch.size))return failure(cpu,"native sprite queue publication");
     if(sprite_batch.admitted){mem_write32(cpu,0x8037cc30,sprite_batch.end);cpu->gpr[3]=0x8037c428;}
+    const u32 eote_margin=margin_sprite_count;
     if(sprite_finish(cpu))return 1;
+    if(eote_scene_set)eote_scene_mark((WiiMm9Memory){cpu,read_memory},eote_from,cpu->gpr[4],sprite_batch.address,
+        sprite_batch.admitted?sprite_batch.end:sprite_batch.address,sprite_anchor!=0,eote_margin,margin_sprite_count);
     cpu->pc=cpu->lr;++cpu->cycles;return 1;
 }
 static void overlay_write_byte(void* user,u32 address,u8 value){mem_write8(user,address,value);}
@@ -405,7 +423,7 @@ static bool retire_logical_inputs(CPUState* cpu) {
     if(!r8(cpu,0x80316d28+3) && r8(cpu,0x80316d28+4)<2) {
         for(u32 n=0;n<4;n++){const u32 slot=r32(cpu,0x80281e48+n*4)>>4;if(slot>3)return false;mem_write8(cpu,0x8039b190+0x90+slot,0);mem_write32(cpu,0x8039b190+0x94+slot*4,0);}
         mem_write32(cpu,0x8037c428+0x800,0x8037c428);mem_write32(cpu,0x8037c428+0x808,0x8037c428);mem_write32(cpu,0x8037c428+0x80c,0x8037c428);mem_write32(cpu,0x8037c428+0x810,0x8037cc28);
-          margin_sprite_count=hud_anchor_count=0;
+          margin_sprite_count=hud_anchor_count=0;eote_scene_reset();
     }
     mem_write32(cpu,0x803b9308,prepared->final_sprite_count);mem_write32(cpu,0x803b930c,0);return !input_invalid;
 }
@@ -439,6 +457,14 @@ bool wii_mm9_renderer_hook_start(WiiGx* gx,const GcWiiNativeRenderApi* render,co
     const WiiMm9Memory memory={gx->cpu,read_memory};screen_renderer=wii_mm9_screen_create(memory,render);prepared=calloc(1,sizeof *prepared);
     overlay_renderer=wii_mm9_overlay_create(memory,overlay_write_byte,render);
     if(!screen_renderer || !overlay_renderer || !prepared){wii_mm9_screen_destroy(screen_renderer);screen_renderer=NULL;wii_mm9_overlay_destroy(overlay_renderer);overlay_renderer=NULL;free(prepared);prepared=NULL;return false;}
+#ifndef _WIN32
+    *(void**)&eote_scene_set=gx->library?dlsym(gx->library,"eote_scene_set"):NULL;
+    EoteStepWait eote_wait=NULL;*(void**)&eote_wait=gx->library?dlsym(gx->library,"eote_step_wait"):NULL;
+    eote_bind_clock(eote_wait);
+    const char* eote_on=getenv("EOTE"),*eote_checks=getenv("EOTE_CHECK");
+    if(eote_on && !strcmp(eote_on,"0"))eote_scene_set=NULL;
+    eote_check=eote_checks?atoi(eote_checks):0;eote_scene=NULL;eote_scene_reset();
+#endif
     owner=gx;frame_api=frame;output_api=NULL;verified=oracle_pending=false;frames=uncovered=failed=oracle_checked=oracle_different=0;oracle_max_delta=0;
     margin_sprite_count=0;sprite_attested=sprite_pending=false;
     sprite_calls=sprite_records=sprite_margins=sprite_oracle_checked=0;
@@ -563,6 +589,8 @@ void wii_mm9_renderer_hook_stop(void) {
     printf("{\"native_mm9_renderer\":%u,\"compositor_frames\":%llu,\"screen_draws\":%llu,\"screen_mesh_uploads\":%llu,\"uncovered\":%llu,\"failed\":%llu,\"oracle_frames\":%llu,\"oracle_different_pixels\":%llu,\"oracle_max_channel_delta\":%u}\n",WIILLR_MM9_RENDERER_MODE,(unsigned long long)frames,(unsigned long long)status.draws,(unsigned long long)status.mesh_uploads,(unsigned long long)uncovered,(unsigned long long)failed,(unsigned long long)oracle_checked,(unsigned long long)oracle_different,oracle_max_delta);
     wii_mm9_screen_destroy(screen_renderer);screen_renderer=NULL;wii_mm9_overlay_destroy(overlay_renderer);overlay_renderer=NULL;free(prepared);prepared=NULL;free(oracle_entry);oracle_entry=NULL;
     free(view_rgba);view_rgba=NULL;view_capacity=view_width=0;view_enabled=view_ready=camera_attested=false;
+    if(eote_scene_set)eote_scene_summary();
+    eote_scene=NULL;eote_scene_set=NULL;eote_bind_clock(NULL);
     owner=NULL;frame_api=NULL;output_api=NULL;
 }
 

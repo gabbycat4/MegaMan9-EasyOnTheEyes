@@ -145,6 +145,16 @@ def main() -> int:
         return {'kind': 'wad', 'sha256': source_inputs.digest(source), 'title_id': expected_title,
                 'boot_sha256': source_inputs.digest(output)}
 
+    # Easy on the Eyes: our additions to the graphics library (eyes/gpu.cmake).
+    build_run = build.run
+
+    def run_with_eyes(command, *rest, **more):
+        if '-S' in command and command[command.index('-S') + 1] == str(ENGINE / 'cmake/gpu'):
+            command = [*command, '-DEOTE_ROOT=' + REPO.as_posix(),
+                       '-DCMAKE_PROJECT_wiillr_graphics_INCLUDE=' + (REPO / 'eyes/gpu.cmake').as_posix()]
+        return build_run(command, *rest, **more)
+
+    build.run = run_with_eyes
     source_inputs.original_programs = only_this_game
     source_inputs.run = run
     source_inputs.original_wad_boot = program

@@ -252,7 +252,8 @@ static int owned_call(CPUState* cpu,u32 address) {
     else if(p==0x99394){if(!owned_view(cpu))return owned_stop(cpu,"native camera");++owned.setups;}
     else if(p==0xe8024){if(cpu->gpr[3]>3)return owned_stop(cpu,"palette group");++owned.palettes;}
     else if(p==0x83730) {
-        if(r32(cpu,0x80305230)!=0x8030522c) {
+        eote_overlay=r32(cpu,0x80305230)!=0x8030522c;
+        if(eote_overlay) {
             if(!owned.view_ready || input_invalid)return owned_stop(cpu,"overlay camera/list");
             const int result=wii_mm9_overlay_draw(overlay_renderer,0x8030522c,0x80305210,0x80272f90,r32(cpu,0x803bb32c),&owned.view);
             if(result<0)return failure(cpu,"native overlay submission");
@@ -280,6 +281,10 @@ static int owned_call(CPUState* cpu,u32 address) {
             const int bound=wide && filtered?owner->presentation->set_filtered_frame(copy.destination,&image,view_tint):
                 owner->presentation->set_frame(copy.destination,wide?&image:NULL);
             if(!bound)return failure(cpu,"host view binding");
+            /* Text and pictures of the overlay are not among our pieces yet. */
+            if(wide && filtered && eote_scene && eote_scene_set && !eote_overlay) {
+                EoteScene scene=*eote_scene;scene.tint=view_tint;eote_scene_set(&scene);
+            }
         }
         /* With native startup there is no SDK draw-done waiter/interrupt to
          * wake. The typed barrier retires the same ordered copy effects. */

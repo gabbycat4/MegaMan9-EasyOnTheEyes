@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Easy on the Eyes. Included at the end of native/mm9_compositor.cpp, whose
+// readers it shares. The same order, clipping and colors as compose(), but every
+// layer and sprite piece stays a picture of its own with its true place.
+#include "scene.h"
+#include <cmath>
+#include <unordered_map>
+namespace {
+constexpr int eote_pad=16;              // spare pixels round a layer
+constexpr uint32_t eote_hero=0x80313ed8;  // Mega Man himself: his drawing part, 0x40 into the object
+struct EoteMark {uint32_t begin,end,object,table;int32_t x,y,camera_x,camera_y;bool hud;unsigned margin0,margin1;};
+struct EotePast {uint64_t step;int32_t x,y;uint32_t table;};
+struct EoteLayerPast {bool valid{};uint32_t map{},tiles{};unsigned mode{};std::array<uint16_t,224> u{},v{};};
+struct EoteState {
+    std::vector<EoteMark> marks;
+    std::unordered_map<uint32_t,EotePast> past;
+    std::array<EoteLayerPast,4> layers;
+    uint64_t step{};uint32_t scene{~0u};
+    bool camera{};int32_t camera_x{},camera_y{};
+    bool follow{};int32_t whole_x{};
+    std::vector<uint32_t> atlas=std::vector<uint32_t>(EOTE_ATLAS_WIDTH*EOTE_ATLAS_ROWS);
+    std::vector<EoteQuad> quads;
+    EoteScene out{};
+    unsigned shelf_x{},shelf_y{},shelf_h{};
+    uint64_t checked{},wrong{},worst{},cuts{},unmatched{},mismatch_camera{},followed{};
+} eote;
+bool eote_place(unsigned w,unsigned h,unsigned& u,unsigned& v) {
+    if(eote.shelf_x+w>EOTE_ATLAS_WIDTH){eote.shelf_x=0;eote.shelf_y+=eote.shelf_h;eote.shelf_h=0;}
+    if(eote.shelf_y+h>EOTE_ATLAS_ROWS)return false;
+    u=eote.shelf_x;v=eote.shelf_y;eote.shelf_x+=w;eote.shelf_h=std::max(eote.shelf_h,h);return true;
+}
+uint32_t eote_rgba(uint16_t c) {
+    const unsigned r=c>>11,g=(c>>5)&63,b=c&31;
+    return ((r<<3)|(r>>2))|(((g<<2)|(g>>4))<<8)|(((b<<3)|(b>>2))<<16)|0xff000000u;
+}
+int eote_wrap(unsigned now,unsigned before,unsigned size) {
+    int d=int((now-before)&(size-1));return d>=int(size/2)?d-int(size):d;
+}
+bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins,unsigned margin_count,
+                const WiiMm9SpriteAnchor* anchors,unsigned anchor_count) {
+    ++eote.step;eote.quads.clear();eote.shelf_x=eote.shelf_y=eote.shelf_h=0;
+    const int left=int(width-256)/2;
+    const auto scene=r.u16(0x803140c0);
+    const bool centered=scene==0x0000 || scene==0x0101,finite=scene==0x0202;
+    bool cut=uint32_t(scene)!=eote.scene;eote.scene=scene;
+    // The camera the game drew its figures with, in 1/256 pixel.
+    bool camera=false;int32_t cx=0,cy=0;
+    for(const auto& m:eote.marks)if(!m.hud){cx=m.camera_x;cy=m.camera_y;camera=true;break;}
+    NativePalette background{r,0},sprites{r,1};
+    const auto config=r.u32(world+0x40),flags=r.u32(world),enabled=r.u32(config)>>8;
+    const auto graphics=r.u32(resources+0x258);
+    std::array<Layer,4> layers{};
+    for(unsigned order=0;order<4;++order) {
+        const auto id=r.u32(0x80281e48+order*4);need(id<=63,"Unbound MM9 background id");
+        auto& layer=layers[order];layer.slot=id>>4;
+        if(!(enabled&(id&15)))continue;
+        const auto a=r.u16(config+8+layer.slot*2);layer.width=256u<<((a>>14)&1);layer.height=256u<<((a>>15)&1);layer.priority=a&3;
+        layer.map=graphics+((flags>>11)&0x70000)+((a<<3)&0xf800);layer.tiles=graphics+((flags>>8)&0x70000)+((a<<12)&0x3c000);
+        layer.u=r.u16(config+0x10+layer.slot*4);layer.v=r.u16(config+0x12+layer.slot*4);
+        layer.mode=r.u8(backgrounds+0x90+order);layer.scroll=r.u32(backgrounds+0x94+order*4);
+        layer.map_data=r.bytes(layer.map,(layer.width/8)*(layer.height/8)*2);layer.tile_data=r.bytes(layer.tiles,256*256/2);
+        if(!centered && !finite)world_source(r,id,layer);
+    }
+    const auto room=room_view(r,layers);
+    // The picture's own ground decides which camera counts.
+    bool ground=false;int gx=0,gy=0;
+    for(const auto& l:layers)if(l.world_grid){ground=true;gx=l.world_x;gy=l.world_y;break;}
+    if(!camera && ground){cx=gx*256;cy=gy*256;camera=true;}
+    if(camera && ground && (std::abs((cx>>8)-gx)>1 || std::abs((cy>>8)-gy)>1)){++eote.mismatch_camera;cx=gx*256;cy=gy*256;}
+    // The game puts the camera 128 pixels left of Mega Man and drops the rest of
+    // the pixel: 1 1 2 1 1 2 instead of 1.375 every step. While it follows him,
+    // give that rest back. At the last column of a room it has to stay whole.
+    const int32_t whole=cx;bool follow=false;
+    if(camera && ground && !(cx&255)) {
+        const auto place=r.u32(eote_hero+0xc);
+        if(place==eote_hero+0x20) {
+            const auto hero=int32_t(r.u32(place));
+            follow=(hero>>8)-(cx>>8)==128 && !(room.active && int(room.maximum-room.origin)<=256) &&
+                (eote.follow || std::abs(int64_t(whole)-eote.whole_x)<=512);
+            if(follow){cx+=hero&255;++eote.followed;}
+        }
+    }
+    eote.follow=follow;eote.whole_x=whole;
+    if(!camera || !eote.camera || std::abs(int64_t(cx)-eote.camera_x)>eote_pad*256 || std::abs(int64_t(cy)-eote.camera_y)>eote_pad*256) {
+        if(camera && eote.camera)++eote.cuts;
+        cut=true;
+    }
+    const int32_t px=cut?cx:eote.camera_x,py=cut?cy:eote.camera_y;
+    eote.camera=camera;eote.camera_x=cx;eote.camera_y=cy;
+    const int base_x=ground?gx:cx>>8,base_y=ground?gy:cy>>8;
+    auto& out=eote.out;out={};out.serial=uint32_t(eote.step);out.width=width;out.height=240;
+    out.camera_x=float(cx-base_x*256)/256.f;out.camera_y=float(cy-base_y*256)/256.f;
+    out.base_x=base_x;out.base_y=base_y;
+    out.camera_dx=float(px-cx)/256.f;out.camera_dy=float(py-cy)/256.f;
+    if(centered){out.clip0=float(left);out.clip1=float(left+256);}
+    else if(room.active){out.clip0=float(left+int64_t(room.minimum-room.origin));out.clip1=float(left+int64_t(room.maximum-room.origin));out.clip_moves=1;
+        // The original 256 columns are always shown (RoomView::visible).
+        if(out.clip0>float(left)){out.clip0=float(left);out.clip_moves=0;}
+        if(out.clip1<float(left+256)){out.clip1=float(left+256);out.clip_moves=0;}}
+    else{out.clip0=0;out.clip1=float(width);}
+    const auto clear=r.u16(0x8038b2f8+0x26bc);out.backdrop=eote_rgba(rgb565(clear&0x7fff));
+    const auto add_layer=[&](unsigned order)->bool {
+        const auto& l=layers[order];auto& past=eote.layers[order];
+        const bool known=!cut && past.valid && past.map==l.map && past.tiles==l.tiles && past.mode==l.mode;
+        std::array<uint16_t,224> us{},vs{};
+        for(unsigned y=0;y<224;++y) {
+            auto u=l.u,v=l.v;
+            if(l.mode==1)u=r.u16(l.scroll+y*2);else if(l.mode==2)v=r.u16(l.scroll+y*2);
+            else if(l.mode==3){const auto s=r.u32(l.scroll+y*4);u=s&65535;v=s>>16;}
+            us[y]=uint16_t(u);vs[y]=uint16_t(v);
+        }
+        const bool lines=l.mode!=0;const int pad_y=lines?0:eote_pad;
+        const unsigned w=width+2*eote_pad,h=224+2*pad_y;unsigned au,av;
+        if(!eote_place(w,h,au,av))return false;
+        bool any=false;
+        for(int y=-pad_y;y<224+pad_y;++y) {
+            auto* row=eote.atlas.data()+size_t(av+unsigned(y+pad_y))*EOTE_ATLAS_WIDTH+au;
+            std::fill(row,row+w,0u);
+            const unsigned u=lines?us[unsigned(y)]:l.u,v=((lines?vs[unsigned(y)]:l.v)+unsigned(y))&(l.height-1);
+            for(int x=-eote_pad;x<int(width)+eote_pad;) {
+                const int column=finite?std::clamp(x-left,0,255):x-left;
+                unsigned sx=(u+unsigned(column))&(l.width-1),sy=v;uint16_t item;
+                const bool inside=column>=0 && column<256 && y>=0 && y<224;
+                if(l.world_grid && !inside) {
+                    const int wx=l.world_x+column,wy=l.world_y+y;
+                    if(wx<0 || wy<0 || unsigned(wx)>=l.world_width || unsigned(wy)>=l.world_height){++x;continue;}
+                    const auto cell=half(l.world_grid_data,((unsigned(wy)/16)*l.world_stride+unsigned(wx)/16)*2);
+                    if(cell>=l.world_count){++x;continue;}
+                    item=half(l.world_definition_data,cell*8+((unsigned(wy)/8)&1)*4+((unsigned(wx)/8)&1)*2);sx=unsigned(wx);sy=unsigned(wy);
+                } else {
+                    const unsigned tile=((v/256)*(l.width/256)+sx/256)*1024+((v%256)/8)*32+(sx%256)/8;item=half(l.map_data,tile*2);
+                }
+                const bool edge=finite && (x<left || x>=left+256);
+                int stop=x<left?left:x<left+256?left+256:int(width)+eote_pad;
+                const int span=std::min(stop-x,edge?stop-x:int(8u-(sx&7)));
+                const unsigned tx=(item>>6)&31,ty=item>>11,row_in=(item&16)?7-(sy&7):(sy&7);
+                const auto* pixels=l.tile_data+(ty*32+tx)*32+row_in*4;const uint16_t* colors=nullptr;
+                for(int n=0;n<span;++n) {
+                    const unsigned c=(sx&7)+(edge?0u:unsigned(n)),p=(item&32)?7-c:c,b=pixels[p/2],i=(p&1)?b&15:b>>4;
+                    if(!i)continue;
+                    if(!colors)colors=background.table(item&15);
+                    row[x+eote_pad+n]=eote_rgba(colors[i]);any=true;
+                }
+                x+=span;
+            }
+        }
+        const auto quad=[&](unsigned first,unsigned count,float x,float y,float dx,float dy,uint8_t kind) {
+            EoteQuad q{};q.x=x;q.y=y;q.dx=dx;q.dy=dy;q.ix=int16_t(-eote_pad);q.iy=int16_t(8+int(first)-pad_y);
+            q.u=uint16_t(au);q.v=uint16_t(av+first);q.w=uint16_t(w);q.h=uint16_t(count);q.kind=kind;q.clip=1;eote.quads.push_back(q);
+        };
+        if(any) {
+            const float x0=float(-eote_pad);
+            if(!lines) {
+                const float y0=float(8-pad_y);
+                if(l.world_grid && ground && l.world_x==gx && l.world_y==gy)quad(0,h,x0,y0,0,0,EOTE_WORLD);
+                else {
+                    int dx=known?eote_wrap(l.u,past.u[0],l.width):0,dy=known?eote_wrap(l.v,past.v[0],l.height):0;
+                    if(std::abs(dx)>eote_pad || std::abs(dy)>eote_pad || finite)dx=dy=0;
+                    quad(0,h,x0,y0,float(dx),float(dy),EOTE_FIXED);
+                }
+            } else for(unsigned y=0;y<224;) {
+                const auto way=[&](unsigned n){int d=known?eote_wrap(us[n],past.u[n],l.width):0;return std::abs(d)>eote_pad || finite?0:d;};
+                unsigned end=y+1;const int d=way(y);while(end<224 && way(end)==d)++end;
+                quad(y,end-y,x0,float(8+y),float(d),0,EOTE_FIXED);y=end;
+            }
+        }
+        past.valid=true;past.map=l.map;past.tiles=l.tiles;past.mode=l.mode;past.u=us;past.v=vs;return true;
+    };
+    // Sprite pieces in the order of the queue, each with the mark it came from.
+    struct Piece {Sprite s;const EoteMark* mark;};
+    std::vector<Piece> pieces;
+    const auto begin=r.u32(sprite_pool+0x80c),end=r.u32(sprite_pool+0x808),tiles=r.u32(resources+0x25c);
+    unsigned next=0,anchor=0;size_t mark=0;
+    const auto insert=[&](uint32_t at) {
+        while(next<margin_count && margins[next].before<=at) {
+            const unsigned index=next;const auto& in=margins[next++];
+            if(in.before<begin || in.x>=int(width)-left || in.x+int(in.width)<=-left || in.y>=224 || in.y+int(in.height)<=0)continue;
+            Sprite s{};s.tiles=tiles+in.tile*32;s.width=in.width;s.height=in.height;s.palette=in.palette;s.priority=in.priority;s.x=in.x;s.y=in.y;
+            s.flip_x=in.flags&1;s.flip_y=in.flags&2;s.limited=in.flags&4;s.margin=true;s.tile_data=r.bytes(s.tiles,s.width*s.height/2);
+            const EoteMark* owner=nullptr;for(const auto& m:eote.marks)if(index>=m.margin0 && index<m.margin1){owner=&m;break;}
+            pieces.push_back({s,owner});
+        }
+    };
+    for(auto at=begin;at<end;at+=8) {
+        insert(at);const auto d=r.u32(at),p=r.u32(at+4);
+        Sprite s{};s.width=1u<<(((d>>2)&7)+3);s.height=1u<<(((d>>5)&7)+3);s.tiles=tiles+(d>>16)*32;s.palette=(d>>8)&255;s.priority=d&3;
+        s.kind=(p>>6)&7;s.x=signed10(p>>12);s.y=signed10(p>>22);s.flip_x=(p>>10)&1;s.flip_y=(p>>11)&1;s.limited=(p>>9)&1;
+        while(anchor<anchor_count && anchors[anchor].end<=at)++anchor;
+        if(!centered && anchor<anchor_count && anchors[anchor].begin<=at && at<anchors[anchor].end){s.x+=anchors[anchor].edge*left;s.anchored=true;}
+        if(!s.kind)s.tile_data=r.bytes(s.tiles,s.width*s.height/2);
+        while(mark<eote.marks.size() && eote.marks[mark].end<=at)++mark;
+        pieces.push_back({s,mark<eote.marks.size() && eote.marks[mark].begin<=at?&eote.marks[mark]:nullptr});
+    }
+    insert(end);
+    const auto limit=r.u32(0x803b930c);std::array<unsigned,224> used{},margin_used{};
+    const auto add_sprite=[&](const Piece& piece)->bool {
+        const auto& s=piece.s;
+        std::array<bool,1024> blank{};
+        if(limit && s.limited)for(unsigned n=0;n<s.height;++n){const int y=s.y+int(n);if(y<0 || y>=224)continue;
+            auto& count=s.margin?margin_used[unsigned(y)]:used[unsigned(y)];if(count>=limit)blank[n]=true;else ++count;}
+        if(s.kind || s.x+int(s.width)+left<-eote_pad || s.x+left>int(width)+eote_pad || s.y>224+eote_pad || s.y+int(s.height)<-eote_pad)return true;
+        unsigned au,av;if(!eote_place(s.width,s.height,au,av))return false;
+        const auto* colors=sprites.table(s.palette);bool any=false;
+        for(unsigned y=0;y<s.height;++y) {
+            auto* row=eote.atlas.data()+size_t(av+y)*EOTE_ATLAS_WIDTH+au;
+            const unsigned py=s.flip_y?s.height-1-y:y;
+            for(unsigned x=0;x<s.width;++x) {
+                const auto i=blank[y]?0u:nibble(s.tile_data,s.width,s.flip_x?s.width-1-x:x,py);
+                row[x]=i?eote_rgba(colors[i]):0u;any|=i!=0;
+            }
+        }
+        if(!any)return true;
+        EoteQuad q{};q.ix=int16_t(s.x+left);q.iy=int16_t(s.y+8);q.x=float(q.ix);q.y=float(q.iy);
+        q.u=uint16_t(au);q.v=uint16_t(av);q.w=uint16_t(s.width);q.h=uint16_t(s.height);q.clip=!s.anchored;q.kind=EOTE_FIXED;
+        const auto* m=piece.mark;
+        if(m)q.owner=m->object;
+        if(m && !m->hud && !s.anchored && !centered && !finite) {
+            // The original shows floor((object - camera) / 256). Give the lost part back.
+            const int32_t sx=m->x-m->camera_x,sy=m->y-m->camera_y;
+            q.x+=float(sx-((sx>>8)<<8))/256.f;q.y+=float(sy-((sy>>8)<<8))/256.f;
+            int32_t ox=m->x,oy=m->y;
+            const auto old=eote.past.find(m->object);
+            if(!cut && old!=eote.past.end() && eote.step-old->second.step<=4) {
+                const int64_t age=int64_t(eote.step-old->second.step);
+                ox=int32_t(m->x-(int64_t(m->x)-old->second.x)/age);oy=int32_t(m->y-(int64_t(m->y)-old->second.y)/age);
+                if(std::abs(int64_t(ox)-m->x)>eote_pad*256 || std::abs(int64_t(oy)-m->y)>eote_pad*256){ox=m->x;oy=m->y;}
+            }
+            const bool still=ox==m->x && oy==m->y;
+            q.kind=still?EOTE_WORLD:EOTE_MOVER;
+            // WORLD and MOVER places are kept without the camera's own fraction; the drawer adds the camera.
+            q.x+=float(m->camera_x-base_x*256)/256.f;q.y+=float(m->camera_y-base_y*256)/256.f;
+            q.dx=float(ox-m->x)/256.f;q.dy=float(oy-m->y)/256.f;
+        } else if(!m)++eote.unmatched;
+        eote.quads.push_back(q);return true;
+    };
+    for(int priority=3;priority>=0;--priority) {
+        for(int order=3;order>=0;--order)if(layers[unsigned(order)].width && layers[unsigned(order)].priority==unsigned(priority) && !add_layer(unsigned(order)))return false;
+        for(const auto& p:pieces)if(p.s.priority==unsigned(priority) && !add_sprite(p))return false;
+    }
+    for(unsigned n=0;n<4;++n)if(!layers[n].width)eote.layers[n].valid=false;
+    static FILE* const raw=std::getenv("EOTE_RAW")?std::fopen(std::getenv("EOTE_RAW"),"w"):nullptr;
+    if(raw){std::fprintf(raw,"%llu %04x even %d room %d cam %d %d ground %d %d cut %d",(unsigned long long)eote.step,eote.scene,cx,room.active?int(room.maximum-room.origin):-1,whole,cy,gx,gy,int(cut));
+        for(const auto& m:eote.marks)std::fprintf(raw," | %x %d %d c %d %d%s",m.object,m.x,m.y,m.camera_x,m.camera_y,m.hud?" hud":"");std::fputc('\n',raw);}
+    for(const auto& m:eote.marks)if(!m.hud)eote.past[m.object]={eote.step,m.x,m.y,m.table};
+    if(!(eote.step&255))for(auto i=eote.past.begin();i!=eote.past.end();)i=eote.step-i->second.step>16?eote.past.erase(i):std::next(i);
+    out.quads=eote.quads.data();out.count=uint32_t(eote.quads.size());out.atlas=eote.atlas.data();out.atlas_rows=eote.shelf_y+eote.shelf_h;
+    return true;
+}
+// The safety net: put the same pieces down on whole pixels, compare with the author's picture.
+unsigned eote_differs(const uint8_t* author) {
+    const auto& s=eote.out;std::vector<uint32_t> image(size_t(s.width)*240,0);
+    const int c0=int(s.clip0),c1=int(s.clip1);
+    for(int y=8;y<232;++y)for(int x=std::max(c0,0);x<std::min(c1,int(s.width));++x)image[size_t(y)*s.width+unsigned(x)]=s.backdrop;
+    for(const auto& q:eote.quads)for(int y=0;y<q.h;++y)for(int x=0;x<q.w;++x) {
+        const int X=q.ix+x,Y=q.iy+y;if(Y<8 || Y>=232 || X<0 || X>=int(s.width) || (q.clip && (X<c0 || X>=c1)))continue;
+        const auto c=eote.atlas[size_t(q.v+y)*EOTE_ATLAS_WIDTH+q.u+unsigned(x)];if(c)image[size_t(Y)*s.width+unsigned(X)]=c;
+    }
+    unsigned wrong=0;
+    for(size_t n=0;n<image.size();++n) {
+        uint32_t a;std::memcpy(&a,author+n*4,4);if((a&0xffffff)!=(image[n]&0xffffff))++wrong;
+    }
+    return wrong;
+}
+}
+extern "C" void eote_scene_mark(WiiMm9Memory memory,uint32_t object,uint32_t camera,uint32_t begin,uint32_t end,int hud,
+                                uint32_t margin0,uint32_t margin1) {
+    if(begin==end && margin0==margin1)return;
+    try {
+        const Reader r{memory};const auto place=r.u32(object+0xc);
+        eote.marks.push_back({begin,end,object,r.u32(object+8),int32_t(r.u32(place)),int32_t(r.u32(place+4)),
+            int32_t(r.u32(camera+8)),int32_t(r.u32(camera+0xc)),hud!=0,margin0,margin1});
+    }catch(const std::exception&){}
+}
+extern "C" void eote_scene_reset(void){eote.marks.clear();}
+extern "C" const EoteScene* eote_scene_build(WiiMm9Memory memory,uint32_t width,const WiiMm9ViewLayout* layout,
+                                             const uint8_t* author,int check) {
+    try {
+        if(!eote_build({memory},width,layout->margins,layout->margin_count,layout->anchors,layout->anchor_count))return nullptr;
+    }catch(const std::exception& e){static bool said;if(!said)std::fprintf(stderr,"[eyes] scene: %s\n",e.what());said=true;eote.camera=false;return nullptr;}
+    if(check && author) {
+        const auto wrong=eote_differs(author);++eote.checked;
+        if(wrong){++eote.wrong;eote.worst=std::max<uint64_t>(eote.worst,wrong);
+            if(eote.wrong<=20 || check>1)std::fprintf(stderr,"[eyes] WRONG step %llu: %u pixels, scene %04x\n",(unsigned long long)eote.step,wrong,eote.scene);}
+    }
+    return &eote.out;
+}
+extern "C" void eote_scene_summary(void) {
+    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu\n",
+        (unsigned long long)eote.step,(unsigned long long)eote.checked,(unsigned long long)eote.wrong,(unsigned long long)eote.worst,
+        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed);
+}
