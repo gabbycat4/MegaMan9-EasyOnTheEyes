@@ -100,6 +100,7 @@ struct Out { @builtin(position) at:vec4<f32>, @location(0) @interpolate(flat) so
     out.source=source;out.place=place;return out;
 }
 @fragment fn fs(in:Out)->@location(0) vec4<f32> {
+    if(in.source.w>0.5){return vec4<f32>(in.source.rgb*info.tint.rgb,1.0);}
     let texel=in.source.xy+(in.at.xy-in.place.xy)/info.extent.zw;
     let color=textureLoad(atlas,vec2<i32>(floor(texel)),0);
     if(color.a<0.5){discard;}
@@ -159,10 +160,19 @@ struct Drawer {
         if(motion)std::fprintf(motion,"P %u %.2f %.4f %.4f\n",h.serial,double(phase),double(h.base_x)+double(scx/X),double(h.base_y)+double(scy/Y));
         float c0=h.clip0*X,c1=h.clip1*X;
         if(h.clip_moves){c0-=scx;c1-=scx;}
+        float d0=h.below0*X,d1=h.below1*X;
+        if(h.below_moves){d0-=scx;d1-=scx;}
         const float top=8*Y,bottom=232*Y,wide=float(h.width)*X;
         list.clear();
+        // The empty background has a color too.
+        const auto empty=[&](float a,float b,float t,float u) {
+            a=std::max(a,0.f);b=std::min(b,wide);t=std::max(t,top);u=std::min(u,bottom);
+            if(a<b && t<u)list.push_back({{a,t,b,u},{float(h.backdrop&255)/255.f,float((h.backdrop>>8)&255)/255.f,float((h.backdrop>>16)&255)/255.f,1}});
+        };
+        const float middle=h.below>0?h.below*Y-scy:bottom;
+        empty(c0,c1,top,middle);if(h.below>0)empty(d0,d1,middle,bottom);
         const auto add=[&](float x,float y,const EoteQuad& q) {
-            const float lo=q.clip?std::max(c0,0.f):0.f,hi=q.clip?std::min(c1,wide):wide;
+            const float lo=q.clip==2?std::max(d0,0.f):q.clip?std::max(c0,0.f):0.f,hi=q.clip==2?std::min(d1,wide):q.clip?std::min(c1,wide):wide;
             if(x>=hi || x+q.w*X<=lo || y>=bottom || y+q.h*Y<=top)return;
             // Cut the piece at the room's edge; its texels keep their place.
             const float a=std::max(x,lo),b=std::min(x+q.w*X,hi),t=std::max(y,top),u=std::min(y+q.h*Y,bottom);

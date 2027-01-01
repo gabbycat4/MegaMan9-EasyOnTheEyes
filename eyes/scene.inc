@@ -19,11 +19,13 @@ struct EoteState {
     uint64_t step{};uint32_t scene{~0u};
     bool camera{};int32_t camera_x{},camera_y{};
     bool follow{};int32_t whole_x{};
+    bool slide{},edges{};int ground_y{},ground_x{};
     std::vector<uint32_t> atlas=std::vector<uint32_t>(EOTE_ATLAS_WIDTH*EOTE_ATLAS_ROWS);
     std::vector<EoteQuad> quads;
+    uint32_t sky{};                        // the background color the game asked for
     EoteScene out{};
     unsigned shelf_x{},shelf_y{},shelf_h{};
-    uint64_t checked{},wrong{},worst{},cuts{},unmatched{},mismatch_camera{},followed{},stars{};
+    uint64_t checked{},wrong{},worst{},cuts{},unmatched{},mismatch_camera{},followed{},stars{},slides{},doors{};
 } eote;
 bool eote_place(unsigned w,unsigned h,unsigned& u,unsigned& v) {
     if(eote.shelf_x+w>EOTE_ATLAS_WIDTH){eote.shelf_x=0;eote.shelf_y+=eote.shelf_h;eote.shelf_h=0;}
@@ -82,6 +84,14 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         }
     }
     eote.follow=follow;eote.whole_x=whole;
+    // From room to room, up or down, the picture takes 64 steps for 224 rows:
+    // 3.5 each, shown as 4 3 4 3. Every second step has lost half a pixel.
+    const auto row224=[](int y){return ((y%224)+224)%224;};
+    const int moved=std::abs(gy-eote.ground_y),at=row224(gy);
+    const bool slide=ground && !cut && (cy&255)==0 && (cy>>8)==gy && (moved==3 || moved==4) &&
+        (at%7==0 || at%7==3) && (row224(eote.ground_y)%7==0 || row224(eote.ground_y)%7==3) && (at%7)!=(row224(eote.ground_y)%7);
+    if(slide){++eote.slides;if(at%7==3)cy+=128;}
+    eote.slide=slide;eote.ground_y=gy;
     // A picture without figures has no camera. For its layers that is no new scene.
     const bool layers_cut=cut || (camera && eote.camera &&
         (std::abs(int64_t(cx)-eote.camera_x)>eote_pad*256 || std::abs(int64_t(cy)-eote.camera_y)>eote_pad*256));
@@ -102,7 +112,38 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         if(out.clip0>float(left)){out.clip0=float(left);out.clip_moves=0;}
         if(out.clip1<float(left+256)){out.clip1=float(left+256);out.clip_moves=0;}}
     else{out.clip0=0;out.clip1=float(width);}
-    const auto clear=r.u16(0x8038b2f8+0x26bc);out.backdrop=eote_rgba(rgb565(clear&0x7fff));
+    // While rooms slide, two are in the picture. Each keeps its own width; the
+    // original takes the width of one for both, and changes it half way.
+    int below=0;eote.edges=false;
+    const auto edges=[&](const Layer& l,int x,int y,float& c0,float& c1) {
+        const auto one=camera_room(r,l.world_layout,l.world_width,l.world_height,x,y);
+        c0=std::min(float(left+int64_t(one.minimum-one.origin)),float(left));
+        c1=std::max(float(left+int64_t(one.maximum-one.origin)),float(left+256));
+    };
+    if(slide && at && room.active)for(const auto& l:layers)if(l.world_grid) {
+        edges(l,gx,gy-at,out.clip0,out.clip1);edges(l,gx,gy-at+224,out.below0,out.below1);
+        out.clip_moves=out.below_moves=0;eote.edges=true;
+        below=8+224-at;out.below=float(below);break;
+    }
+    // Through a boss door the picture goes 4 a step, sideways. The strips beside
+    // the original picture close and open slowly on the way.
+    const int column=((gx%256)+256)%256;
+    const bool door=ground && !cut && !follow && column && std::abs(gx-eote.ground_x)==4 && !at && room.active;
+    if(door)for(const auto& l:layers)if(l.world_grid) {
+        const auto here=camera_room(r,l.world_layout,l.world_width,l.world_height,gx-column,gy);
+        if(here.maximum!=gx-column+256)break;          // one wide room, no door
+        float a0,a1,b0,b1;edges(l,gx-column,gy,a0,a1);edges(l,gx-column+256,gy,b0,b1);
+        const auto inside=[&](float v){return std::clamp(v,0.f,float(width));};
+        const float t=float(column)/256.f;
+        out.clip0=inside(a0)+t*(inside(b0)-inside(a0));out.clip1=inside(a1)+t*(inside(b1)-inside(a1));
+        out.clip_moves=0;eote.edges=true;++eote.doors;break;
+    }
+    eote.ground_x=gx;
+    const auto clear=r.u16(0x8038b2f8+0x26bc);out.backdrop=eote.sky=eote_rgba(rgb565(clear&0x7fff));
+    // Choosing a boss flashes the whole background white and black, 7 steps each.
+    // Calm: it stays black. EOTE_FLASH=1 gives the original.
+    static const bool flash=std::getenv("EOTE_FLASH") && *std::getenv("EOTE_FLASH")=='1';
+    if(finite && !flash && out.backdrop==0xffffffffu)out.backdrop=0xff000000u;
     const auto add_layer=[&](unsigned order)->bool {
         const auto& l=layers[order];auto& past=eote.layers[order];
         const bool known=!layers_cut && past.valid && past.map==l.map && past.tiles==l.tiles && past.mode==l.mode;
@@ -163,8 +204,16 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             }
         }
         const auto quad=[&](unsigned first,unsigned count,float x,float y,float dx,float dy,uint8_t kind) {
-            EoteQuad q{};q.x=x;q.y=y;q.dx=dx;q.dy=dy;q.ix=int16_t(-eote_pad);q.iy=int16_t(8+int(first)-pad_y);
-            q.u=uint16_t(au);q.v=uint16_t(av+first);q.w=uint16_t(w);q.h=uint16_t(count);q.kind=kind;q.clip=1;eote.quads.push_back(q);
+            EoteQuad q{};uint8_t clip=1;
+            const int row=8+int(first)-pad_y;
+            if(below && row<below && row+int(count)>below) {      // one piece for each room
+                const unsigned upper=unsigned(below-row);
+                q.x=x;q.y=y;q.dx=dx;q.dy=dy;q.ix=int16_t(-eote_pad);q.iy=int16_t(row);q.u=uint16_t(au);q.v=uint16_t(av+first);
+                q.w=uint16_t(w);q.h=uint16_t(upper);q.kind=kind;q.clip=1;eote.quads.push_back(q);
+                first+=upper;count-=upper;y+=float(upper);clip=2;
+            } else if(below && row>=below)clip=2;
+            q.x=x;q.y=y;q.dx=dx;q.dy=dy;q.ix=int16_t(-eote_pad);q.iy=int16_t(8+int(first)-pad_y);
+            q.u=uint16_t(au);q.v=uint16_t(av+first);q.w=uint16_t(w);q.h=uint16_t(count);q.kind=kind;q.clip=clip;eote.quads.push_back(q);
         };
         if(any) {
             const float x0=float(-eote_pad);
@@ -238,10 +287,12 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         }
         if(!any)return true;
         EoteQuad q{};q.ix=int16_t(s.x+left);q.iy=int16_t(s.y+8);q.x=float(q.ix);q.y=float(q.iy);
-        q.u=uint16_t(au);q.v=uint16_t(av);q.w=uint16_t(s.width);q.h=uint16_t(s.height);q.clip=!s.anchored;q.kind=EOTE_FIXED;
+        q.u=uint16_t(au);q.v=uint16_t(av);q.w=uint16_t(s.width);q.h=uint16_t(s.height);q.clip=s.anchored?0:below && q.iy+int(s.height)/2>=below?2:1;q.kind=EOTE_FIXED;
         const auto* m=piece.mark;
         if(m)q.owner=m->object;
-        if(m && !m->hud && !s.anchored && !centered && !finite) {
+        // A box of text has no camera: it stands on the screen.
+        const bool near=m && std::abs((m->camera_x>>8)-base_x)<=eote_pad && std::abs((m->camera_y>>8)-base_y)<=eote_pad;
+        if(near && !m->hud && !s.anchored && !centered && !finite) {
             // The original shows floor((object - camera) / 256). Give the lost part back.
             const int32_t sx=m->x-m->camera_x,sy=m->y-m->camera_y;
             q.x+=float(sx-((sx>>8)<<8))/256.f;q.y+=float(sy-((sy>>8)<<8))/256.f;
@@ -277,13 +328,16 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
 unsigned eote_differs(const uint8_t* author) {
     const auto& s=eote.out;std::vector<uint32_t> image(size_t(s.width)*240,0);
     const int c0=int(s.clip0),c1=int(s.clip1);
-    for(int y=8;y<232;++y)for(int x=std::max(c0,0);x<std::min(c1,int(s.width));++x)image[size_t(y)*s.width+unsigned(x)]=s.backdrop;
+    for(int y=8;y<232;++y)for(int x=std::max(c0,0);x<std::min(c1,int(s.width));++x)image[size_t(y)*s.width+unsigned(x)]=eote.sky;
     for(const auto& q:eote.quads)for(int y=0;y<q.h;++y)for(int x=0;x<q.w;++x) {
         const int X=q.ix+x,Y=q.iy+y;if(Y<8 || Y>=232 || X<0 || X>=int(s.width) || (q.clip && (X<c0 || X>=c1)))continue;
         const auto c=eote.atlas[size_t(q.v+y)*EOTE_ATLAS_WIDTH+q.u+unsigned(x)];if(c)image[size_t(Y)*s.width+unsigned(X)]=c;
     }
     unsigned wrong=0;
+    // While two rooms slide, the edges beside the original 256 columns differ on purpose.
+    const int inner=int(s.width-256)/2;
     for(size_t n=0;n<image.size();++n) {
+        if(eote.edges){const int x=int(n%s.width);if(x<inner || x>=inner+256)continue;}
         uint32_t a;std::memcpy(&a,author+n*4,4);if((a&0xffffff)!=(image[n]&0xffffff))++wrong;
     }
     return wrong;
@@ -312,7 +366,7 @@ extern "C" const EoteScene* eote_scene_build(WiiMm9Memory memory,uint32_t width,
     return &eote.out;
 }
 extern "C" void eote_scene_summary(void) {
-    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu, stars even %llu\n",
+    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu, stars even %llu, room slides even %llu, door slides %llu\n",
         (unsigned long long)eote.step,(unsigned long long)eote.checked,(unsigned long long)eote.wrong,(unsigned long long)eote.worst,
-        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed,(unsigned long long)eote.stars);
+        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed,(unsigned long long)eote.stars,(unsigned long long)eote.slides,(unsigned long long)eote.doors);
 }

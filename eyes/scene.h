@@ -16,7 +16,7 @@ typedef struct {
     float x,y,dx,dy;       /* now, and the way back to the step before */
     int16_t ix,iy;         /* where the original picture has it: whole pixels */
     uint16_t u,v,w,h;      /* in the atlas */
-    uint8_t kind,clip,pad[2];
+    uint8_t kind,clip,pad[2];  /* clip: 0 none, 1 the room, 2 the room below while rooms slide */
     uint32_t owner;        /* the game's object, for the log */
 } EoteQuad;
 typedef struct {
@@ -25,6 +25,8 @@ typedef struct {
     float camera_x,camera_y,camera_dx,camera_dy;   /* relative to a whole pixel */
     float clip0,clip1;                             /* room or canvas, in view pixels now */
     uint32_t clip_moves;
+    float below;                                   /* first row of the room below, 0 = one room */
+    float below0,below1;uint32_t below_moves;      /* its own edges */
     int32_t base_x,base_y;                         /* the whole pixel, for the log */
     const EoteQuad* quads;uint32_t count;
     const uint32_t* atlas;uint32_t atlas_rows;
