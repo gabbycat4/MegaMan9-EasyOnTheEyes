@@ -3,3 +3,15 @@
 /private/
 __pycache__/
 *.pyc
+
+# Easy on the Eyes: private files never belong in git
+*.wad
+*.WAD
+*.bin
+*.key
+*.app
+*.tar
+*.state
+*.log
+*.mp4
+*.AppImage
