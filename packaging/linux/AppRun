@@ -3,6 +3,28 @@
 # Settings, saves and save states live in ~/.local/share/megaman9-eote, never
 # in the AppImage. WAD and key stay where the player keeps them.
 here=$(dirname "$(readlink -f "$0")")
+
+# --make-key FILE: cuts the 16 bytes the launcher wants out of the player's own
+# keys.bin or NAND dump (nanddumper@IOS and BootMii write the same layout).
+if [ "${1:-}" = "--make-key" ]; then
+    from=${2:-}
+    [ -f "$from" ] || { echo "Which file? Use:  --make-key /path/to/your/keys.bin" >&2; exit 1; }
+    size=$(stat -L -c %s "$from"); base=$((size - 1024)); to=$(dirname "$from")/wii-common-key.bin
+    case "$size" in
+        1024|553649152) ;;
+        16) echo "This file has 16 bytes: it is already what the launcher wants."; exit 0 ;;
+        *) echo "This is not a keys.bin (1024 bytes) or a NAND dump with keys (553649152 bytes). It has $size bytes." >&2; exit 1 ;;
+    esac
+    [ ! -e "$to" ] || { echo "There is already a $to" >&2; exit 1; }
+    umask 077
+    dd if="$from" of="$to" bs=1 skip=$((base + 276)) count=16 status=none || exit 1
+    if [ "$(od -An -v -tx1 -w1 "$to" | sort -u | wc -l)" -lt 4 ]; then
+        rm -f "$to"; echo "There is no key in this file." >&2; exit 1
+    fi
+    echo "Done: $to"
+    echo "In the launcher choose Settings, Wii common key, and this file. Keep it to yourself."
+    exit 0
+fi
 export WIILLR_USER_DIR="${WIILLR_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/megaman9-eote}"
 mkdir -p "$WIILLR_USER_DIR" || exit 1
 exec "$here/game/Mega Man 9" "$@"

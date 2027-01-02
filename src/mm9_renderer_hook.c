@@ -25,6 +25,7 @@ void eote_scene_reset(void);
 const EoteScene* eote_scene_build(WiiMm9Memory,u32,const WiiMm9ViewLayout*,const u8*,int);
 void eote_scene_summary(void);
 void eote_bind_clock(EoteStepWait);
+int eote_tv(void);
 static EoteSceneSet eote_scene_set;
 static const EoteScene* eote_scene;
 static bool eote_overlay;
@@ -108,10 +109,14 @@ static bool review_renderer_body(const CPUState* cpu,uint32_t address,WiiReviewH
 static bool current_view_width(u32* width) {
     *width=view_enabled?view_fixed_width:256;
     if(*width)return true;
+    /* Easy on the Eyes: a plasma calls itself 1024x768, but its glass is wide. */
+    if(eote_scene_set && eote_tv()){*width=342;return true;}
     u32 w,h;if(!owner->presentation->window_size(&w,&h) || !h)return false;
     const double desired=256.0*0.75*(double)w/(double)h;
     *width=desired>=WII_MM9_VIEW_MAX_WIDTH?WII_MM9_VIEW_MAX_WIDTH:
         desired<=256?256:2u*(u32)(desired/2.0+0.5);
+    /* At 256 the author's plain picture would be shown, without our part. */
+    if(eote_scene_set && *width<258)*width=258;
     return true;
 }
 static bool prepare_view(CPUState* cpu) {

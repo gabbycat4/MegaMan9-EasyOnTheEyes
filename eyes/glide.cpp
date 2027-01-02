@@ -130,6 +130,7 @@ struct Info { amount:vec4<f32>, bars:array<vec4<f32>,4> };
     }}
     return vec4<f32>(mix(here.rgb,sum,info.amount.x),1.0);
 })";
+std::atomic<int> tv{0};                           // 1 whole dots on a TV, 2 fill
 std::atomic<int> softening{0};                    // percent, from the machine thread
 struct Instance {float place[4],source[4];};
 struct Panel {uint32_t serial,width,height;int place;std::vector<uint32_t> pixels;};
@@ -138,6 +139,7 @@ struct Drawer {
     wgpu::RenderPipeline pipeline;wgpu::Texture atlas;wgpu::TextureView atlas_view;
     wgpu::Buffer uniform,instances;uint64_t room=0;
     gpu::TextureWithSampler target;uint32_t kx=0,ky=0,uploaded=0;
+    float unit_x=0,unit_y=0,at_x=0,at_y=0;bool exact=false;    // one game dot and the picture's corner, in ours
     std::vector<Instance> list;
     gpu::TextureWithSampler soft;gpu::TextureWithSampler* result=nullptr;     // result: what goes to the screen
     wgpu::RenderPipeline soft_pipeline;wgpu::Buffer soft_info;
@@ -160,7 +162,7 @@ struct Drawer {
         }
         // A quarter of a game pixel to each side, but at least one of ours.
         float info[20]{amount,std::max(1.f,float(kx)/4),std::max(1.f,float(ky)/4),0};
-        for(uint32_t n=0;n<h.bar_count && n<4;++n)for(int k=0;k<4;++k)info[4+n*4+uint32_t(k)]=h.bars[n][k]*float(k&1?ky:kx);
+        for(uint32_t n=0;n<h.bar_count && n<4;++n)for(int k=0;k<4;++k)info[4+n*4+uint32_t(k)]=(k&1?at_y:at_x)+h.bars[n][k]*(k&1?unit_y:unit_x);
         gpu::g_queue.WriteBuffer(soft_info,0,info,sizeof info);
         const std::array entries{wgpu::BindGroupEntry{.binding=0,.textureView=target.view},wgpu::BindGroupEntry{.binding=1,.buffer=soft_info,.size=80},
             wgpu::BindGroupEntry{.binding=2,.sampler=target.sampler}};
@@ -193,9 +195,20 @@ struct Drawer {
     // Draw at the next whole number above the screen, shrink afterwards: even pixels (clean fill).
     void size(uint32_t width,uint32_t height) {
         const auto& c=gpu::g_graphicsConfig.surfaceConfiguration;
-        const uint32_t x=std::clamp((c.width+width-1)/width,2u,10u),y=std::clamp((c.height+height-1)/height,2u,10u);
-        if(target.texture && target.size.width==width*x && target.size.height==height*y)return;
-        kx=x;ky=y;target.size={width*x,height*y,1};target.format=wgpu::TextureFormat::RGBA8Unorm;
+        // A TV: our picture has the screen's own dots, and every game dot the same whole
+        // number of them. 342 x 3 = 1026: on 1024 one dot is cut off at each side.
+        exact=tv.load()>0 && c.width>=width && c.height>=224;
+        uint32_t want_w,want_h;
+        if(exact) {
+            kx=std::max(1u,uint32_t(float(c.width)*1.01f/float(width)));ky=std::max(1u,uint32_t(float(c.height)*1.01f/float(height)));
+            unit_x=float(kx);unit_y=tv.load()==2?float(c.height)/224.f:float(ky);want_w=c.width;want_h=c.height;
+            at_x=std::floor((float(want_w)-float(width)*unit_x)/2);at_y=std::floor((float(want_h)-float(height)*unit_y)/2);
+        } else {
+            const uint32_t x=std::clamp((c.width+width-1)/width,2u,10u),y=std::clamp((c.height+height-1)/height,2u,10u);
+            kx=x;ky=y;unit_x=float(x);unit_y=float(y);at_x=at_y=0;want_w=width*x;want_h=height*y;
+        }
+        if(target.texture && target.size.width==want_w && target.size.height==want_h)return;
+        target.size={want_w,want_h,1};target.format=wgpu::TextureFormat::RGBA8Unorm;
         const wgpu::TextureDescriptor d{.label="Easy on the Eyes picture",.usage=wgpu::TextureUsage::RenderAttachment|wgpu::TextureUsage::TextureBinding|
             wgpu::TextureUsage::CopySrc,.size=target.size,.format=target.format};
         target.texture=gpu::g_device.CreateTexture(&d);target.view=target.texture.CreateView();
@@ -237,7 +250,7 @@ struct Drawer {
             if(h.atlas_rows)gpu::g_queue.WriteTexture(&to,p.atlas.data(),p.atlas.size()*4,&from,&extent);
             uploaded=h.serial;
         }
-        const float X=float(kx),Y=float(ky),back=1.f-phase;
+        const float X=unit_x,Y=unit_y,back=1.f-phase;
         const auto snap=[](float v,float k){return std::floor(v*k+0.5f);};
         const float cx=h.camera_x+back*h.camera_dx,cy=h.camera_y+back*h.camera_dy;
         const float scx=snap(cx,X),scy=snap(cy,Y);
@@ -272,6 +285,7 @@ struct Drawer {
             if(motion && q.kind==EOTE_FIXED && q.h<32 && q.w>300)std::fprintf(motion,"L %d %.4f\n",int(q.iy),double(x/X));
             add(x,y,q);
         }
+        if(at_x!=0 || at_y!=0)for(auto& i:list){i.place[0]+=at_x;i.place[2]+=at_x;i.place[1]+=at_y;i.place[3]+=at_y;}
         const uint64_t bytes=std::max<uint64_t>(sizeof(Instance),list.size()*sizeof(Instance));
         // Each picture of a step is submitted before the next one is written.
         if(room<bytes){room=bytes*2;const wgpu::BufferDescriptor d{.usage=wgpu::BufferUsage::Vertex|wgpu::BufferUsage::CopyDst,.size=room};instances=gpu::g_device.CreateBuffer(&d);}
@@ -313,6 +327,7 @@ void show(wgpu::CommandEncoder& encoder,const Picture& picture,const std::functi
     gpu::set_present_source_override(drawer->result);
     pace().part(Pace::DRAW);
     // Our texture has whole-number pixels; on the screen it takes the shape of the original's.
+    if(drawer->exact){width=drawer->target.size.width;height=drawer->target.size.height;}
     const bool fill=SDL_GetHintBoolean("GCNLLR_GX_FILL_WINDOW",false);
     if(!fill)gpu::set_fixed_present_aspect(width,height);
     callback(encoder);
@@ -414,6 +429,7 @@ extern "C" EOTE_EXPORT int eote_step_wait(void) {
     return 1;
 }
 // The list of save states: place 0 in the middle, 1 a note near the bottom. Nothing = away.
+extern "C" EOTE_EXPORT void eote_screen_set(int screen){eote::tv=screen;}
 extern "C" EOTE_EXPORT void eote_rate_set(int pictures){eote::wanted=pictures;}
 extern "C" EOTE_EXPORT int eote_rate_most(void){return eote::pictures.load()*60;}
 extern "C" EOTE_EXPORT void eote_soften_set(int percent){eote::softening=std::clamp(percent,0,100);}

@@ -298,26 +298,35 @@ bool draw_list() {
 // ---- the comfort box, kept in comfort.cfg ----
 struct Choice {const char* name;int value;};
 struct Row {const char* title;const char* key;const char* test;std::vector<Choice> choices;int now;};
-enum {CAMERA,SHAKE,SOFTEN,PICTURES,ROWS};
+enum {CAMERA,SHAKE,SOFTEN,PICTURES,SCREEN,ROWS};
 struct Comfort {
     Row rows[ROWS]={{"Camera","camera","EOTE_CAMERA",{{"As the game",1},{"Soft",4},{"Gentle",8}},2},
         {"Screen shake","shake","EOTE_SHAKE",{{"Off",0},{"As the game",1}},0},
         {"Still softening","soften","EOTE_SOFTEN",{{"Off",0},{"Light",40},{"Medium",55},{"Strong",70}},2},
-        {"Pictures a second","pictures","EOTE_PICTURES",{{"60",60},{"120",120},{"240",0}},2}};
-    int row=0;bool known=false;void (*soften)(int)=nullptr;void (*rate)(int)=nullptr;int (*most)()=nullptr;
+        {"Pictures a second","pictures","EOTE_PICTURES",{{"60",60},{"120",120},{"240",0}},2},
+        {"Screen","screen","EOTE_SCREEN",{{"Monitor",0},{"Plasma / TV",1},{"TV, fill",2}},0}};
+    int row=0;bool known=false;void (*soften)(int)=nullptr;void (*rate)(int)=nullptr;int (*most)()=nullptr;void (*screen)(int)=nullptr;
     int value(int n)const{return rows[n].choices[size_t(rows[n].now)].value;}
 } comfort;
 void comfort_apply() {
     eote_scene_camera(comfort.value(CAMERA));eote_scene_shake(comfort.value(SHAKE));
     if(comfort.soften)comfort.soften(comfort.value(SOFTEN));
     if(comfort.rate)comfort.rate(comfort.value(PICTURES));
+    if(comfort.screen)comfort.screen(comfort.value(SCREEN));
 }
 fs::path comfort_file(){return folder().parent_path()/"comfort.cfg";}
 void comfort_pick(Row& row,int value){for(size_t n=0;n<row.choices.size();++n)if(row.choices[n].value==value)row.now=int(n);}
 void comfort_read() {
     std::ifstream in(comfort_file());std::string word;int value=0;comfort.known=bool(in);
-    while(in>>word>>value)for(auto& row:comfort.rows)if(word==row.key)comfort_pick(row,value);
-    for(auto& row:comfort.rows)if(const char* v=std::getenv(row.test))comfort_pick(row,std::atoi(v));    // tests, for one run
+    bool screen=false;
+    while(in>>word>>value)for(auto& row:comfort.rows)if(word==row.key){comfort_pick(row,value);screen|=word=="screen";}
+    // Never chosen: 1024x768 at 60 is how a plasma with wide glass introduces itself.
+    if(const SDL_DisplayMode* mode=screen?nullptr:SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()))
+        if(mode->w==1024 && mode->h==768 && mode->refresh_rate<61)comfort_pick(comfort.rows[SCREEN],1);
+    for(auto& row:comfort.rows)if(const char* v=std::getenv(row.test)) {                       // tests, for one run
+        const std::string w=v;comfort_pick(row,w=="monitor"?0:w=="tv"?1:w=="tvfill"?2:std::atoi(v));
+    }
+    std::fprintf(stderr,"[eyes] comfort:");for(int n=0;n<ROWS;++n)std::fprintf(stderr," %s %s",comfort.rows[n].key,comfort.rows[n].choices[size_t(comfort.rows[n].now)].name);std::fputc('\n',stderr);
 }
 void comfort_write(){std::ofstream out(comfort_file());for(int n=0;n<ROWS;++n)out<<comfort.rows[n].key<<' '<<comfort.value(n)<<'\n';comfort.known=true;}
 int comfort_most(){const int m=comfort.most?comfort.most():0;return m>0?m:60;}
@@ -430,6 +439,7 @@ bool list(WiiGx* g,bool (*show)(WiiGx*),bool easy) {
     ui.hold=true;return true;
 }
 }
+extern "C" int eote_tv(void){return comfort.value(SCREEN);}
 extern "C" bool eote_states_hold(void){return ui.hold;}
 extern "C" bool eote_states_tick(WiiGx* g,bool (*show)(WiiGx*)) {
     if(!g->visible || !g->machine || g->quit)return true;
@@ -449,6 +459,7 @@ extern "C" bool eote_states_tick(WiiGx* g,bool (*show)(WiiGx*)) {
         ui.looked=true;ui.panel=reinterpret_cast<Panel>(eote_library_symbol(g,"eote_panel_set"));
         comfort.soften=reinterpret_cast<void (*)(int)>(eote_library_symbol(g,"eote_soften_set"));
         comfort.rate=reinterpret_cast<void (*)(int)>(eote_library_symbol(g,"eote_rate_set"));comfort.most=reinterpret_cast<int (*)()>(eote_library_symbol(g,"eote_rate_most"));
+        comfort.screen=reinterpret_cast<void (*)(int)>(eote_library_symbol(g,"eote_screen_set"));
         comfort_read();comfort_apply();
     }
     // Until the box has been used once, say where it is.
