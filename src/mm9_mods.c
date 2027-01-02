@@ -554,3 +554,16 @@ int wii_mm9_mods_status(char* text,size_t capacity) {
         (unsigned long long)state.frozen_frames,(unsigned long long)state.effect_steps,
         state.pools[0].hp,state.pools[1].hp);
 }
+/* Easy on the Eyes: save states keep the health and ammo banks of L1/R1 too. */
+#include "../eyes/state.h"
+size_t eote_mods_state(void* bytes,size_t size,bool load) {
+    if(load) {
+        if(size!=sizeof state)return 0;
+        memcpy(&state,bytes,sizeof state);
+        /* Look at the original code again instead of trusting an old answer. */
+        state.attested=state.rejected=state.startup_attested=state.startup_rejected=false;
+        return size;
+    }
+    if(state.flight!=IDLE || state.teleport!=TELEPORT_NONE || size<sizeof state)return 0;
+    memcpy(bytes,&state,sizeof state);return sizeof state;
+}

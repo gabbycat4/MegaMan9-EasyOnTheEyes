@@ -28,6 +28,7 @@ void eote_bind_clock(EoteStepWait);
 static EoteSceneSet eote_scene_set;
 static const EoteScene* eote_scene;
 static bool eote_overlay;
+static u64 eote_finished;     /* figures queued when the last picture was done */
 static int eote_check;
 
 #define COMPOSITOR 0x800e7308u
@@ -593,4 +594,14 @@ void wii_mm9_renderer_hook_stop(void) {
     eote_scene=NULL;eote_scene_set=NULL;eote_bind_clock(NULL);
     owner=NULL;frame_api=NULL;output_api=NULL;
 }
-
+/* Easy on the Eyes: save states. At rest = no picture is half made. */
+#include "../eyes/state.h"
+bool eote_renderer_rest(void) {
+    return owner && owned.initialized && owned.frames && !owned.scope && !owned.active && !owned.deferred &&
+        !sprite_pending && !oracle_pending && sprite_calls==eote_finished;  /* none for the next picture yet */
+}
+void eote_renderer_loaded(void) {
+    view_ready=false;input_invalid=false;eote_scene=NULL;eote_overlay=false;
+    margin_sprite_count=0;hud_anchor_count=0;spawn_room.ready=false;
+    eote_scene_reset();eote_scene_loaded();
+}

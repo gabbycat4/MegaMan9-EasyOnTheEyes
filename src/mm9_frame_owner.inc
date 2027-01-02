@@ -50,7 +50,7 @@ void wii_mm9_renderer_frame_marker(CPUState* cpu,u32 address) {
             GcnllrNativeGxStatus s;owner->api->status(&s);const u64 bytes=s.fifo_bytes-owned.fifo_start;owned.fifo_bytes+=bytes;
             if(bytes || owner->machine->gp.count || gcn_cp_fifo_rw_distance(&owner->machine->cp))owned_stop(cpu,"unowned graphics in frame");
         }
-        owned.scope=owned.active=owned.view_ready=false;
+        owned.scope=owned.active=owned.view_ready=false;eote_finished=sprite_calls;
     }
 }
 static bool owned_mode(CPUState* cpu) {

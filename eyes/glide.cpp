@@ -107,6 +107,8 @@ struct Out { @builtin(position) at:vec4<f32>, @location(0) @interpolate(flat) so
     return vec4<f32>(color.rgb*info.tint.rgb,1.0);
 })";
 struct Instance {float place[4],source[4];};
+struct Panel {uint32_t serial,width,height;int place;std::vector<uint32_t> pixels;};
+std::mutex panel_mutex;std::shared_ptr<const Panel> panel;       // from the machine thread
 struct Drawer {
     wgpu::RenderPipeline pipeline;wgpu::Texture atlas;wgpu::TextureView atlas_view;
     wgpu::Buffer uniform,instances;uint64_t room=0;
@@ -142,6 +144,33 @@ struct Drawer {
             wgpu::TextureUsage::CopySrc,.size=target.size,.format=target.format};
         target.texture=gpu::g_device.CreateTexture(&d);target.view=target.texture.CreateView();
         const wgpu::SamplerDescriptor s{.magFilter=wgpu::FilterMode::Linear,.minFilter=wgpu::FilterMode::Linear};target.sampler=gpu::g_device.CreateSampler(&s);
+    }
+    // The list of save states, or a short note: one small picture on top.
+    wgpu::Texture sheet;wgpu::Buffer sheet_info,sheet_place;uint32_t sheet_serial=0;
+    void draw_panel(wgpu::CommandEncoder& encoder,const Panel& p) {
+        if(!sheet_info) {
+            const wgpu::BufferDescriptor u{.usage=wgpu::BufferUsage::Uniform|wgpu::BufferUsage::CopyDst,.size=32};sheet_info=gpu::g_device.CreateBuffer(&u);
+            const wgpu::BufferDescriptor v{.usage=wgpu::BufferUsage::Vertex|wgpu::BufferUsage::CopyDst,.size=sizeof(Instance)};sheet_place=gpu::g_device.CreateBuffer(&v);
+        }
+        if(sheet_serial!=p.serial) {
+            sheet_serial=p.serial;const wgpu::Extent3D extent{p.width,p.height,1};
+            const wgpu::TextureDescriptor d{.label="Easy on the Eyes list",.usage=wgpu::TextureUsage::TextureBinding|wgpu::TextureUsage::CopyDst,.size=extent,.format=wgpu::TextureFormat::RGBA8Unorm};
+            sheet=gpu::g_device.CreateTexture(&d);const wgpu::TexelCopyTextureInfo to{.texture=sheet};
+            const wgpu::TexelCopyBufferLayout from{.bytesPerRow=p.width*4,.rowsPerImage=p.height};
+            gpu::g_queue.WriteTexture(&to,p.pixels.data(),p.pixels.size()*4,&from,&extent);
+        }
+        const float W=float(target.size.width),H=float(target.size.height);
+        float scale=std::max(1.f,std::floor(H/(p.place?360.f:300.f)));
+        while(scale>1 && (float(p.width)*scale>W || float(p.height)*scale>H))scale-=1;
+        const float w=float(p.width)*scale,h=float(p.height)*scale,x=std::floor((W-w)/2),y=p.place?std::floor(H*0.96f-h):std::floor((H-h)/2);
+        const Instance one{{x,y,x+w,y+h},{0,0,0,0}};const float info[8]{W,H,scale,scale,1,1,1,1};
+        gpu::g_queue.WriteBuffer(sheet_place,0,&one,sizeof one);gpu::g_queue.WriteBuffer(sheet_info,0,info,sizeof info);
+        const std::array entries{wgpu::BindGroupEntry{.binding=0,.textureView=sheet.CreateView()},wgpu::BindGroupEntry{.binding=1,.buffer=sheet_info,.size=32}};
+        const wgpu::BindGroupDescriptor bd{.layout=pipeline.GetBindGroupLayout(0),.entryCount=entries.size(),.entries=entries.data()};
+        const std::array on{wgpu::RenderPassColorAttachment{.view=target.view,.loadOp=wgpu::LoadOp::Load,.storeOp=wgpu::StoreOp::Store}};
+        const wgpu::RenderPassDescriptor rd{.label="Easy on the Eyes list",.colorAttachmentCount=1,.colorAttachments=on.data()};
+        auto pass=encoder.BeginRenderPass(&rd);pass.SetPipeline(pipeline);pass.SetBindGroup(0,gpu::g_device.CreateBindGroup(&bd));
+        pass.SetVertexBuffer(0,sheet_place);pass.Draw(4,1);pass.End();
     }
     void draw(wgpu::CommandEncoder& encoder,const Picture& p,float phase) {
         const auto& h=p.head;prepare();size(h.width,h.height);
@@ -203,6 +232,8 @@ struct Drawer {
         pass.SetPipeline(pipeline);pass.SetBindGroup(0,group);pass.SetVertexBuffer(0,instances);
         if(!list.empty())pass.Draw(4,uint32_t(list.size()));
         pass.End();
+        std::shared_ptr<const Panel> list_now;{std::lock_guard lock(panel_mutex);list_now=panel;}
+        if(list_now)draw_panel(encoder,*list_now);
     }
 };
 Drawer* drawer=nullptr;
@@ -253,7 +284,15 @@ bool present(wgpu::CommandEncoder& first,const std::function<void(wgpu::CommandE
     clock+=seconds(n*0.995/hz);
     {std::lock_guard lock(clock_mutex);++steps_begun;}
     clock_changed.notify_all();
-    const auto picture=selected;
+    auto picture=selected;
+    if(!picture) {
+        // The list is shown on any picture, also on one that is not ours (then on black).
+        std::lock_guard lock(panel_mutex);
+        if(panel && !panel->place) {
+            static const auto black=[]{auto p=std::make_shared<Picture>();p->head={};p->head.width=342;p->head.height=240;p->head.tint=0xffffffffu;p->head.backdrop=0xff000000u;return p;}();
+            picture=black;
+        }
+    }
     const bool fresh=picture && picture->head.serial!=shown_serial;
     if(picture)shown_serial=picture->head.serial;
     const auto start=Clock::now();
@@ -313,4 +352,13 @@ extern "C" EOTE_EXPORT int eote_step_wait(void) {
     steps_waited=steps_submitted;
     clock_changed.wait_for(lock,std::chrono::milliseconds(200),[]{return steps_begun>=steps_submitted;});
     return 1;
+}
+// The list of save states: place 0 in the middle, 1 a note near the bottom. Nothing = away.
+extern "C" EOTE_EXPORT int eote_panel_set(const uint32_t* pixels,uint32_t width,uint32_t height,int place) {
+    std::shared_ptr<eote::Panel> p;
+    if(pixels && width && height && width<=1024 && height<=1024) {
+        static uint32_t serial=0;p=std::make_shared<eote::Panel>();p->serial=++serial;p->width=width;p->height=height;p->place=place;
+        p->pixels.assign(pixels,pixels+size_t(width)*height);
+    }
+    std::lock_guard lock(eote::panel_mutex);eote::panel=std::move(p);return eote::enabled() && eote::pictures.load()>0;
 }
