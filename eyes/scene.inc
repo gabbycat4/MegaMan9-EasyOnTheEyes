@@ -177,16 +177,17 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         if(!ground && !centered && !finite && l.width==256 && !l.world_grid) {
             enum:uint8_t {EMPTY,PLAIN,OPEN};std::array<uint8_t,28> kind{};std::array<bool,28> sloped{};constexpr int most_over=16;
             for(unsigned n=0;n<28;++n) {
-                const unsigned v=(lines?vs[n*8]:l.v)+n*8;bool straight=!(v&7);
-                for(unsigned y=n*8;lines && y<n*8+8;++y)straight&=!(us[y]&255) && vs[y]==vs[n*8];
-                if(!lines)straight&=!(l.u&255);
+                bool straight=true;
+                for(unsigned y=n*8;lines && y<n*8+8;++y)straight&=!(us[y]&255);
+                if(!lines)straight&=!(l.u&7) && (!(l.u&255) || !known || past.u[0]==l.u);  // a box may stand aside, not move
                 // Stars pass through their start now and then. They are never text.
                 if(l.mode && (eote.scene==0x0401 || eote.scene==0x0601) && ((n>=2 && n<8) || (n>=20 && n<26)))straight=false;
                 if(!straight){kind[n]=OPEN;sloped[n]=true;continue;}
-                const unsigned row=(v&(l.height-1))/8,map=(row/32)*1024+(row&31)*32;
                 // 0..15: a tile line of one color; 16: more than one.
                 const auto line=[&](unsigned column,unsigned y)->unsigned {
-                    const auto item=half(l.map_data,(map+column)*2);
+                    const unsigned v=((lines?vs[n*8+y]:l.v)+n*8+y)&(l.height-1),map=(v/256)*1024+((v%256)/8)*32;
+                    y=v&7;
+                    const auto item=half(l.map_data,(map+((column+(lines?0:l.u/8))&31))*2);
                     const auto* d=l.tile_data+((item>>11)*32+((item>>6)&31))*32+((item&16)?7-y:y)*4;
                     for(unsigned x=1;x<4;++x)if(d[x]!=d[0])return 0x1000;
                     return (d[0]>>4)!=(d[0]&15)?0x1000u:(d[0]&15)?unsigned(item&15)*16+(d[0]&15):0u;
@@ -207,6 +208,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                 int beyond=0;bool figure=false;bool straight=!whole;for(unsigned m=n;m<end;++m)straight&=!sloped[m];
                 if(straight) {
                     const auto blank=[&](unsigned x) {
+                        x=(x+(lines?0u:unsigned(l.u)))&255;
                         for(unsigned y=n*8;y<end*8;++y) {
                             const unsigned v=((lines?vs[y]:l.v)+y)&(l.height-1);
                             const auto item=half(l.map_data,((v/256)*1024+((v%256)/8)*32+x/8)*2);
@@ -223,6 +225,23 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                 for(;n<end;++n){if(whole)alone[n]=eote.edges=true;if(figure){lone[n]=eote.edges=true;over[n]=beyond;if(beyond)eote.trim=most_over;}}
             }
         }
+        // Menus: two pages side by side, and the strips showed pieces of the other one.
+        // Each page gets the whole width, its one-colored wall going on beside it; sliding
+        // from page to page then goes the whole width in the same time.
+        bool pages=!ground && !centered && !finite && l.width==512 && !l.world_grid && !lines && !(l.v&7);
+        unsigned wall=0;                       // palette * 16 + color; a box may touch the edge with its outline, color 0
+        for(unsigned n=0;pages && n<28;++n)for(unsigned y=0;pages && y<8;++y) {
+            const unsigned v=(l.v+n*8+y)&(l.height-1);
+            for(const unsigned x:{0u,255u,256u,511u}) {
+                const auto item=half(l.map_data,((v/256)*2048+(x/256)*1024+((v%256)/8)*32+(x%256)/8)*2);
+                const unsigned c=(item&32)?7-(x&7):x&7,d=(l.tile_data+((item>>11)*32+((item>>6)&31))*32+((item&16)?7-y:y)*4)[c/2];
+                const unsigned i=(c&1)?d&15:d>>4,one=i?unsigned(item&15)*16+i:0;
+                if(!n && !y && !x)wall=one;
+                pages&=wall && (one==wall || (n && !one));
+            }
+        }
+        const unsigned page_at=pages?(l.u&511)*width:0;         // in 1/256 pixel
+        if(pages){eote.edges=true;if(l.u&255)eote.trim=128;}
         const unsigned w=width+2*eote_pad,h=224+2*pad_y;unsigned au,av;
         if(!eote_place(w,h,au,av))return false;
         bool any=false;
@@ -236,6 +255,12 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             for(int x=-eote_pad;x<int(width)+eote_pad;) {
                 const int column=shut?std::clamp(x-left,0,255):x-left;
                 unsigned sx=(u+unsigned(column))&(l.width-1),sy=v;uint16_t item;
+                if(pages) {
+                    const unsigned at=(page_at/256+unsigned(x+2*int(width)))%(2*width);
+                    const int in=int(at%width)-left;
+                    if(in<0 || in>=256){row[x+eote_pad]=eote_rgba(background.table(wall/16)[wall&15]);any=true;++x;continue;}
+                    sx=(at/width)*256+unsigned(in);
+                }
                 const bool inside=column>=0 && column<256 && y>=0 && y<224;
                 if(l.world_grid && !inside) {
                     const int wx=l.world_x+column,wy=l.world_y+y;
@@ -248,7 +273,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                 }
                 const bool edge=shut && (x<left || x>=left+256);
                 int stop=x<left?left:x<left+256?left+256:int(width)+eote_pad;
-                const int span=std::min(stop-x,edge?stop-x:int(8u-(sx&7)));
+                const int span=pages?1:std::min(stop-x,edge?stop-x:int(8u-(sx&7)));
                 const unsigned tx=(item>>6)&31,ty=item>>11,row_in=(item&16)?7-(sy&7):(sy&7);
                 const auto* pixels=l.tile_data+(ty*32+tx)*32+row_in*4;const uint16_t* colors=nullptr;
                 for(int n=0;n<span;++n) {
@@ -280,7 +305,9 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                 else {
                     int dx=known?eote_wrap(l.u,past.u[0],l.width):0,dy=known?eote_wrap(l.v,past.v[0],l.height):0;
                     if(std::abs(dx)>eote_pad || std::abs(dy)>eote_pad || finite)dx=dy=0;
-                    quad(0,h,x0,y0,float(dx),float(dy),EOTE_FIXED);
+                    // The pages' even way, and the part of a pixel it was cut off by.
+                    const float wide=pages?float(width)/256.f:1.f;
+                    quad(0,h,x0-float(page_at&255)/256.f,y0,float(dx)*wide,float(dy),EOTE_FIXED);
                 }
             } else for(unsigned y=0;y<224;) {
                 // The way of a line in this step, and the part of a pixel it was cut off by, in 1/256.
