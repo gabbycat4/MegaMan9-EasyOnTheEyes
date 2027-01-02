@@ -15,3 +15,5 @@ __pycache__/
 *.log
 *.mp4
 *.AppImage
+*.AppImage.sha256
+old-appimages/

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mega Man 9, Easy on the Eyes
+Comment=Native Linux version of the WiiWare game; needs your own WAD and your own Wii's key
+Exec=megaman9-eote
+Icon=megaman9-eote
+Categories=Game;ActionGame;
+Terminal=false

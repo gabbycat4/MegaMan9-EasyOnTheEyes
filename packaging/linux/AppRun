@@ -1,0 +1,8 @@
+#!/bin/sh
+# Mega Man 9, Easy on the Eyes: AppImage entry point.
+# Settings, saves and save states live in ~/.local/share/megaman9-eote, never
+# in the AppImage. WAD and key stay where the player keeps them.
+here=$(dirname "$(readlink -f "$0")")
+export WIILLR_USER_DIR="${WIILLR_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/megaman9-eote}"
+mkdir -p "$WIILLR_USER_DIR" || exit 1
+exec "$here/game/Mega Man 9" "$@"
