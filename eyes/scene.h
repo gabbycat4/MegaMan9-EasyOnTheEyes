@@ -28,6 +28,8 @@ typedef struct {
     float below;                                   /* first row of the room below, 0 = one room */
     float below0,below1;uint32_t below_moves;      /* its own edges */
     int32_t base_x,base_y;                         /* the whole pixel, for the log */
+    float still,still_before;                      /* 1 = the camera stands still, for the softening */
+    float bars[4][4];uint32_t bar_count;           /* energy bars: always sharp; x0 y0 x1 y1 in view pixels */
     const EoteQuad* quads;uint32_t count;
     const uint32_t* atlas;uint32_t atlas_rows;
 } EoteScene;

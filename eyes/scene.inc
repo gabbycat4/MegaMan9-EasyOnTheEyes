@@ -8,10 +8,12 @@
 namespace {
 constexpr int eote_pad=16;              // spare pixels round a layer
 constexpr uint32_t eote_stars=0x803150b4; // the boss introduction: places of its 32 rows of stars, 1/256 pixel
+constexpr uint32_t eote_center=0x80304dec;// the middle of the camera, x and y: a shake never moves it
 constexpr uint32_t eote_hero=0x80313ed8;  // Mega Man himself: his drawing part, 0x40 into the object
 struct EoteMark {uint32_t begin,end,object,table;int32_t x,y,camera_x,camera_y;bool hud;unsigned margin0,margin1;};
 struct EotePast {uint64_t step;int32_t x,y;uint32_t table;};
-struct EoteLayerPast {bool valid{},stars{};std::array<uint16_t,32> star{};uint32_t map{},tiles{};unsigned mode{};std::array<uint16_t,224> u{},v{};};
+struct EoteLayerPast {bool valid{},stars{};unsigned rest_u{},rest_v{};int back_x{},back_y{};
+    unsigned at{};std::array<std::array<int32_t,224>,8> trail{};std::array<int32_t,224> behind{};std::array<uint16_t,32> star{};uint32_t map{},tiles{};unsigned mode{};std::array<uint16_t,224> u{},v{};};
 struct EoteState {
     std::vector<EoteMark> marks;
     std::unordered_map<uint32_t,EotePast> past;
@@ -19,7 +21,11 @@ struct EoteState {
     uint64_t step{};uint32_t scene{~0u};
     bool camera{};int32_t camera_x{},camera_y{};
     bool follow{};int32_t whole_x{};
-    bool slide{},edges{};int trim{};int ground_y{},ground_x{};
+    bool slide{},edges{},door{};int trim{};int ground_y{},ground_x{};
+    // The gentle camera: the mean of its last places. It never looks where the real one was not.
+    std::array<int32_t,8> trail{};unsigned trail_at{};int64_t shown{};bool trailing{};
+    bool settled{},shaking{};int shake_x{},shake_y{};float jolt_x{},jolt_y{};uint64_t shakes{};   // how far a shake has thrown the picture
+    float still{};unsigned calm{};uint64_t eased{};int32_t most{};
     std::vector<uint32_t> atlas=std::vector<uint32_t>(EOTE_ATLAS_WIDTH*EOTE_ATLAS_ROWS);
     std::vector<EoteQuad> quads;
     uint32_t sky{};                        // the background color the game asked for
@@ -39,6 +45,8 @@ uint32_t eote_rgba(uint16_t c) {
 int eote_wrap(unsigned now,unsigned before,unsigned size) {
     int d=int((now-before)&(size-1));return d>=int(size/2)?d-int(size):d;
 }
+bool eote_shake=false;                       // false: crashes do not shake the picture
+unsigned eote_steps=8;                       // 1 as the game, 4 soft, 8 gentle: the walk's rhythm is 8 steps long
 bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins,unsigned margin_count,
                 const WiiMm9SpriteAnchor* anchors,unsigned anchor_count) {
     ++eote.step;eote.quads.clear();eote.shelf_x=eote.shelf_y=eote.shelf_h=0;
@@ -70,6 +78,16 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
     for(const auto& l:layers)if(l.world_grid){ground=true;gx=l.world_x;gy=l.world_y;break;}
     if(!camera && ground){cx=gx*256;cy=gy*256;camera=true;}
     if(camera && ground && (std::abs((cx>>8)-gx)>1 || std::abs((cy>>8)-gy)>1)){++eote.mismatch_camera;cx=gx*256;cy=gy*256;}
+    // A crash throws the picture about for a while, up to 8 pixels. The middle of the
+    // camera stays calm. Only when both were together before: rooms and doors are apart for other reasons.
+    eote.shake_x=eote.shake_y=0;
+    if(camera && ground) {
+        const int ax=gx-((int32_t(r.u32(eote_center))>>8)-128),ay=gy-((int32_t(r.u32(eote_center+4))>>8)-112);
+        const bool together=!ax && !ay,thrown=!together && (cut || eote.settled || eote.shaking) && std::abs(ax)<=12 && std::abs(ay)<=12;
+        eote.shaking=thrown;eote.settled=together;
+        if(thrown){eote.shake_x=ax;eote.shake_y=ay;cx=(gx-ax)*256;cy=(gy-ay)*256;++eote.shakes;}
+    } else eote.settled=eote.shaking=false;
+    const bool thrown=eote.shake_x || eote.shake_y;
     // The game puts the camera 128 pixels left of Mega Man and drops the rest of
     // the pixel: 1 1 2 1 1 2 instead of 1.375 every step. While it follows him,
     // give that rest back. At the last column of a room it has to stay whole.
@@ -88,7 +106,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
     // 3.5 each, shown as 4 3 4 3. Every second step has lost half a pixel.
     const auto row224=[](int y){return ((y%224)+224)%224;};
     const int moved=std::abs(gy-eote.ground_y),at=row224(gy);
-    const bool slide=ground && !cut && (cy&255)==0 && (cy>>8)==gy && (moved==3 || moved==4) &&
+    const bool slide=ground && !cut && eote.settled && (cy&255)==0 && (cy>>8)==gy && (moved==3 || moved==4) &&
         (at%7==0 || at%7==3) && (row224(eote.ground_y)%7==0 || row224(eote.ground_y)%7==3) && (at%7)!=(row224(eote.ground_y)%7);
     if(slide){++eote.slides;if(at%7==3)cy+=128;}
     eote.slide=slide;eote.ground_y=gy;
@@ -138,7 +156,39 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         out.clip0=inside(a0)+t*(inside(b0)-inside(a0));out.clip1=inside(a1)+t*(inside(b1)-inside(a1));
         out.clip_moves=0;eote.edges=true;++eote.doors;break;
     }
+    const bool through=door || (eote.door && ground && !cut && std::abs(gx-eote.ground_x)==4);eote.door=door;   // its last step too
     eote.ground_x=gx;
+    // Turning, starting and stopping take a moment. Places in 1/2048 pixel.
+    {
+        const int64_t before=eote.trailing?eote.shown:int64_t(cx)*8;int64_t now=int64_t(cx)*8;
+        const bool stage=camera && ground && !centered && !finite;
+        if(!stage || cut || !eote.trailing){eote.trail.fill(cx);eote.trailing=stage;}
+        else {
+            // A door or a ladder room moves the picture by itself: the trail goes along.
+            const int32_t last=eote.trail[eote.trail_at];
+            if(slide || through)for(auto& t:eote.trail)t+=cx-last;
+            eote.trail_at=(eote.trail_at+1)&7;eote.trail[eote.trail_at]=cx;
+            int64_t sum=0;for(unsigned n=0;n<eote_steps;++n)sum+=eote.trail[(eote.trail_at-n)&7];
+            now=std::clamp<int64_t>(sum*(8/eote_steps),int64_t(cx-12*256)*8,int64_t(cx+12*256)*8);
+            if(now!=int64_t(cx)*8){++eote.eased;eote.most=std::max(eote.most,int32_t(std::abs(now-int64_t(cx)*8)/8));}
+        }
+        const bool fresh=!stage || cut;
+        out.camera_x+=float(now-int64_t(cx)*8)/2048.f;out.camera_dx=fresh?0.f:float(before-now)/2048.f;eote.shown=now;
+        // Still: only after the camera has rested for a moment, and then slowly, so short
+        // steps do not pulse. Creeping changes nothing.
+        const float speed=std::max(std::fabs(out.camera_dx),std::fabs(out.camera_dy));
+        eote.calm=speed<0.3f?std::min(eote.calm+1,1000u):0;
+        float aim=!stage?0.f:eote.calm?1.f:std::max(0.f,1.f-speed);
+        if(stage && ((aim>eote.still && eote.calm<=8) || (aim<eote.still && speed<0.5f)))aim=eote.still;
+        out.still_before=fresh?(stage?1.f:0.f):eote.still;
+        eote.still=fresh?out.still_before:eote.still+std::clamp(aim-eote.still,-1.f/10,1.f/20);
+        if(fresh)eote.calm=1000;
+        out.still=eote.still;
+        // The original shake is put on top of the gentle camera, not mixed into it.
+        const float jx=eote_shake?float(eote.shake_x):0.f,jy=eote_shake?float(eote.shake_y):0.f;
+        out.camera_x+=jx;out.camera_y+=jy;if(!fresh){out.camera_dx+=eote.jolt_x-jx;out.camera_dy+=eote.jolt_y-jy;}
+        eote.jolt_x=jx;eote.jolt_y=jy;
+    }
     const auto clear=r.u16(0x8038b2f8+0x26bc);out.backdrop=eote.sky=eote_rgba(rgb565(clear&0x7fff));
     // Choosing a boss flashes the whole background white and black, 7 steps each.
     // Calm: it stays black. EOTE_FLASH=1 gives the original.
@@ -153,6 +203,12 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             if(l.mode==1)u=r.u16(l.scroll+y*2);else if(l.mode==2)v=r.u16(l.scroll+y*2);
             else if(l.mode==3){const auto s=r.u32(l.scroll+y*4);u=s&65535;v=s>>16;}
             us[y]=uint16_t(u);vs[y]=uint16_t(v);
+        }
+        // A farther layer thrown about in the same way is put back too.
+        int back_x=0,back_y=0;
+        if(!l.mode) {
+            if(!thrown){past.rest_u=l.u;past.rest_v=l.v;}
+            else if(eote_wrap(l.u,past.rest_u,l.width)==eote.shake_x && eote_wrap(l.v,past.rest_v,l.height)==eote.shake_y){back_x=eote.shake_x;back_y=eote.shake_y;}
         }
         static FILE* const rows=std::getenv("EOTE_ROWS")?std::fopen(std::getenv("EOTE_ROWS"),"w"):nullptr;
         if(rows){std::fprintf(rows,"%llu %04x layer %u mode %d u %d v %d size %u %u scroll %08x:",(unsigned long long)eote.step,eote.scene,order,int(l.mode),int(l.u),int(l.v),l.width,l.height,l.scroll);
@@ -297,21 +353,39 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             q.x=x;q.y=y;q.dx=dx;q.dy=dy;q.ix=int16_t(-eote_pad);q.iy=int16_t(8+int(first)-pad_y);
             q.u=uint16_t(au);q.v=uint16_t(av+first);q.w=uint16_t(w);q.h=uint16_t(count);q.kind=kind;q.clip=clip;eote.quads.push_back(q);
         };
+        // Farther layers get the gentle camera too, line by line: how far the shown
+        // place is behind, and the way in this step, both in 1/2048 pixel.
+        std::array<int32_t,224> behind{},way_shown{};
+        if(ground && !finite && !centered) {
+            const auto last=past.at;past.at=(past.at+1)&7;
+            for(unsigned n=0;n<224;++n) {
+                const int d=known?eote_wrap(us[n],past.u[n],l.width)-back_x+past.back_x:1000;
+                if(std::abs(d)>eote_pad){for(auto& t:past.trail)t[n]=0;past.behind[n]=0;continue;}
+                const int32_t here=past.trail[last][n]+d*256;
+                if(slide || through)for(auto& t:past.trail)t[n]+=d*256;
+                past.trail[past.at][n]=here;
+                int64_t sum=0;for(unsigned k=0;k<eote_steps;++k)sum+=past.trail[(past.at-k)&7][n];
+                behind[n]=int32_t(std::clamp<int64_t>(sum*(8/eote_steps)-int64_t(here)*8,-12*2048,12*2048));
+                way_shown[n]=d*2048+behind[n]-past.behind[n];past.behind[n]=behind[n];
+            }
+        }
         if(any) {
             const float x0=float(-eote_pad);
             if(!lines) {
                 const float y0=float(8-pad_y);
                 if(l.world_grid && ground && l.world_x==gx && l.world_y==gy)quad(0,h,x0,y0,0,0,EOTE_WORLD);
                 else {
-                    int dx=known?eote_wrap(l.u,past.u[0],l.width):0,dy=known?eote_wrap(l.v,past.v[0],l.height):0;
+                    int dx=known?eote_wrap(l.u,past.u[0],l.width):0,dy=known?eote_wrap(l.v,past.v[0],l.height)-back_y+past.back_y:0;
                     if(std::abs(dx)>eote_pad || std::abs(dy)>eote_pad || finite)dx=dy=0;
                     // The pages' even way, and the part of a pixel it was cut off by.
                     const float wide=pages?float(width)/256.f:1.f;
-                    quad(0,h,x0-float(page_at&255)/256.f,y0,float(dx)*wide,float(dy),EOTE_FIXED);
+                    quad(0,h,x0-float(page_at&255)/256.f-float(behind[0])/2048.f+float(eote_shake?0:back_x),y0+float(eote_shake?0:back_y),
+                        ground?float(way_shown[0])/2048.f+float(eote_shake?back_x-past.back_x:0):float(dx)*wide,float(dy+(eote_shake?back_y-past.back_y:0)),EOTE_FIXED);
                 }
             } else for(unsigned y=0;y<224;) {
                 // The way of a line in this step, and the part of a pixel it was cut off by, in 1/256.
                 const auto way=[&](unsigned n)->std::array<int,2> {
+                    if(ground && !finite && !centered)return {way_shown[n],behind[n]};
                     const int row=stars?star_row(n):-1;
                     if(row>=0){const int d=stars_known?int16_t(star[unsigned(row)]-past.star[unsigned(row)]):0;
                         return {std::abs(d)>eote_pad*256?0:d,star[unsigned(row)]&255};}
@@ -321,10 +395,11 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                     return {std::abs(d)>eote_pad || finite?0:d*256,0};
                 };
                 unsigned end=y+1;const auto d=way(y);while(end<224 && way(end)==d)++end;
-                quad(y,end-y,x0-float(d[1])/256.f,float(8+y),float(d[0])/256.f,0,EOTE_FIXED);y=end;
+                const float unit=ground && !finite && !centered?2048.f:256.f;
+                quad(y,end-y,x0-float(d[1])/unit,float(8+y),float(d[0])/unit,0,EOTE_FIXED);y=end;
             }
         }
-        past.valid=true;past.map=l.map;past.tiles=l.tiles;past.mode=l.mode;past.stars=stars;past.star=star;past.u=us;past.v=vs;return true;
+        past.valid=true;past.map=l.map;past.tiles=l.tiles;past.mode=l.mode;past.stars=stars;past.star=star;past.u=us;past.v=vs;past.back_x=back_x;past.back_y=back_y;return true;
     };
     // Sprite pieces in the order of the queue, each with the mark it came from.
     struct Piece {Sprite s;const EoteMark* mark;};
@@ -334,7 +409,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
     const auto insert=[&](uint32_t at) {
         while(next<margin_count && margins[next].before<=at) {
             const unsigned index=next;const auto& in=margins[next++];
-            if(in.before<begin || in.x>=int(width)-left || in.x+int(in.width)<=-left || in.y>=224 || in.y+int(in.height)<=0)continue;
+            if(in.before<begin || in.x>=int(width)-left+eote_pad || in.x+int(in.width)<=-left-eote_pad || in.y>=224 || in.y+int(in.height)<=0)continue;
             Sprite s{};s.tiles=tiles+in.tile*32;s.width=in.width;s.height=in.height;s.palette=in.palette;s.priority=in.priority;s.x=in.x;s.y=in.y;
             s.flip_x=in.flags&1;s.flip_y=in.flags&2;s.limited=in.flags&4;s.margin=true;s.tile_data=r.bytes(s.tiles,s.width*s.height/2);
             const EoteMark* owner=nullptr;for(const auto& m:eote.marks)if(index>=m.margin0 && index<m.margin1){owner=&m;break;}
@@ -374,6 +449,11 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         q.u=uint16_t(au);q.v=uint16_t(av);q.w=uint16_t(s.width);q.h=uint16_t(s.height);q.clip=s.anchored?0:below && q.iy+int(s.height)/2>=below?2:1;q.kind=EOTE_FIXED;
         const auto* m=piece.mark;
         if(m)q.owner=m->object;
+        if(s.anchored) {                       // energy bars: remember where, they stay sharp
+            const float a=q.x-2,b=q.y-2,c=q.x+q.w+2,d=q.y+q.h+2;unsigned n=0;
+            for(;n<out.bar_count;++n){auto& o=out.bars[n];if(a<=o[2] && c>=o[0] && b<=o[3] && d>=o[1]){o[0]=std::min(o[0],a);o[1]=std::min(o[1],b);o[2]=std::max(o[2],c);o[3]=std::max(o[3],d);break;}}
+            if(n==out.bar_count && n<4){auto& o=out.bars[out.bar_count++];o[0]=a;o[1]=b;o[2]=c;o[3]=d;}
+        }
         // A box of text has no camera: it stands on the screen.
         const bool near=m && std::abs((m->camera_x>>8)-base_x)<=eote_pad && std::abs((m->camera_y>>8)-base_y)<=eote_pad;
         if(near && !m->hud && !s.anchored && !centered && !finite) {
@@ -437,6 +517,9 @@ extern "C" void eote_scene_mark(WiiMm9Memory memory,uint32_t object,uint32_t cam
     }catch(const std::exception&){}
 }
 extern "C" void eote_scene_reset(void){eote.marks.clear();}
+extern "C" void eote_scene_shake(int on){eote_shake=on!=0;}
+// 1 as the game, 4 soft, 8 gentle.
+extern "C" void eote_scene_camera(int steps){eote_steps=steps==8||steps==4?unsigned(steps):1u;}
 // After a loaded state nothing was anywhere a step ago.
 extern "C" void eote_scene_loaded(void) {
     eote.marks.clear();eote.past.clear();eote.layers={};eote.scene=~0u;eote.camera=eote.follow=eote.slide=false;
@@ -454,7 +537,7 @@ extern "C" const EoteScene* eote_scene_build(WiiMm9Memory memory,uint32_t width,
     return &eote.out;
 }
 extern "C" void eote_scene_summary(void) {
-    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu, stars even %llu, room slides even %llu, door slides %llu\n",
+    std::fprintf(stderr,"[eyes] steps %llu, checked %llu, WRONG %llu (worst %llu pixels), camera cuts %llu, camera apart from ground %llu, pieces without owner %llu, camera even %llu, stars even %llu, room slides even %llu, door slides %llu, camera gentle %llu (most %.2f pixels behind), steps in a shake %llu\n",
         (unsigned long long)eote.step,(unsigned long long)eote.checked,(unsigned long long)eote.wrong,(unsigned long long)eote.worst,
-        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed,(unsigned long long)eote.stars,(unsigned long long)eote.slides,(unsigned long long)eote.doors);
+        (unsigned long long)eote.cuts,(unsigned long long)eote.mismatch_camera,(unsigned long long)eote.unmatched,(unsigned long long)eote.followed,(unsigned long long)eote.stars,(unsigned long long)eote.slides,(unsigned long long)eote.doors,(unsigned long long)eote.eased,double(eote.most)/256.0,(unsigned long long)eote.shakes);
 }

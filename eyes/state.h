@@ -17,6 +17,8 @@ bool eote_bluetooth_load(struct WiiBluetooth*,const uint8_t* bytes,size_t size);
 bool eote_renderer_rest(void);
 void eote_renderer_loaded(void);
 void eote_scene_loaded(void);
+void eote_scene_shake(int on);
+void eote_scene_camera(int steps);                                              /* 1 as the game, 4, 8 */
 size_t eote_mods_state(void* bytes,size_t size,bool load);                       /* 0 = not now */
 #ifdef WIILLR_IOS_H
 bool eote_ios_rest(const WiiIosNative*);

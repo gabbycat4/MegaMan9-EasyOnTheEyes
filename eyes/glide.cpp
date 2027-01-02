@@ -50,6 +50,10 @@ std::mutex clock_mutex;std::condition_variable clock_changed;
 uint64_t steps_submitted=0,steps_begun=0,steps_waited=0;
 std::atomic<int> pictures{0};                     // per game step; 0 = not a screen we can follow
 std::atomic<double> refresh_rate{0};
+std::atomic<int> wanted{0};                       // pictures a second asked for, 0 = as many as the screen shows
+// With fewer pictures than the screen could show, each one stays a little longer.
+int apart(int n){const int w=wanted.load()/60;return w>0 && w<n && n%w==0?n/w:1;}
+float phase_of(int i,int n){const int k=apart(n);return float((i+k-1)/k*k)/float(n);}
 struct Pace {
     uint64_t steps=0,even=0,late_pictures=0;std::array<uint64_t,16> held{};
     Clock::time_point last{};bool running=false;double worst=0;FILE* file=nullptr;
@@ -106,6 +110,27 @@ struct Out { @builtin(position) at:vec4<f32>, @location(0) @interpolate(flat) so
     if(color.a<0.5){discard;}
     return vec4<f32>(color.rgb*info.tint.rgb,1.0);
 })";
+// Still softening: a screen that stands still looks a little like one that moves.
+constexpr char soft_shader[]=R"(
+struct Info { amount:vec4<f32>, bars:array<vec4<f32>,4> };
+@group(0) @binding(0) var scene:texture_2d<f32>;
+@group(0) @binding(1) var<uniform> info:Info;
+@group(0) @binding(2) var smooth_sampler:sampler;
+@vertex fn vs(@builtin(vertex_index) n:u32)->@builtin(position) vec4<f32> {
+    return vec4<f32>(f32((n<<1u)&2u)*2.0-1.0,f32(n&2u)*2.0-1.0,0.0,1.0);
+}
+@fragment fn fs(@builtin(position) at:vec4<f32>)->@location(0) vec4<f32> {
+    let here=textureLoad(scene,vec2<i32>(floor(at.xy)),0);
+    for(var n=0;n<4;n++){let b=info.bars[n];if(at.x>=b.x && at.x<b.z && at.y>=b.y && at.y<b.w){return here;}}
+    let size=vec2<f32>(textureDimensions(scene));
+    var sum=vec3<f32>(0.0);
+    for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
+        let weight=f32((2-abs(x))*(2-abs(y)))/16.0;
+        sum+=weight*textureSampleLevel(scene,smooth_sampler,(at.xy+vec2<f32>(f32(x),f32(y))*info.amount.yz)/size,0.0).rgb;
+    }}
+    return vec4<f32>(mix(here.rgb,sum,info.amount.x),1.0);
+})";
+std::atomic<int> softening{0};                    // percent, from the machine thread
 struct Instance {float place[4],source[4];};
 struct Panel {uint32_t serial,width,height;int place;std::vector<uint32_t> pixels;};
 std::mutex panel_mutex;std::shared_ptr<const Panel> panel;       // from the machine thread
@@ -114,6 +139,37 @@ struct Drawer {
     wgpu::Buffer uniform,instances;uint64_t room=0;
     gpu::TextureWithSampler target;uint32_t kx=0,ky=0,uploaded=0;
     std::vector<Instance> list;
+    gpu::TextureWithSampler soft;gpu::TextureWithSampler* result=nullptr;     // result: what goes to the screen
+    wgpu::RenderPipeline soft_pipeline;wgpu::Buffer soft_info;
+    void soften(wgpu::CommandEncoder& encoder,const EoteScene& h,float amount) {
+        if(!soft_pipeline) {
+            wgpu::ShaderSourceWGSL source{};source.code=soft_shader;
+            const wgpu::ShaderModuleDescriptor md{.nextInChain=&source,.label="Easy on the Eyes softening"};
+            const auto module=gpu::g_device.CreateShaderModule(&md);
+            const wgpu::ColorTargetState color{.format=wgpu::TextureFormat::RGBA8Unorm};
+            const wgpu::FragmentState fragment{.module=module,.entryPoint="fs",.targetCount=1,.targets=&color};
+            const wgpu::RenderPipelineDescriptor d{.label="Easy on the Eyes softening",.vertex={.module=module,.entryPoint="vs"},.fragment=&fragment};
+            soft_pipeline=gpu::g_device.CreateRenderPipeline(&d);
+            const wgpu::BufferDescriptor u{.usage=wgpu::BufferUsage::Uniform|wgpu::BufferUsage::CopyDst,.size=80};soft_info=gpu::g_device.CreateBuffer(&u);
+        }
+        if(!soft.texture || soft.size.width!=target.size.width || soft.size.height!=target.size.height) {
+            soft.size=target.size;soft.format=target.format;
+            const wgpu::TextureDescriptor d{.label="Easy on the Eyes soft picture",.usage=wgpu::TextureUsage::RenderAttachment|wgpu::TextureUsage::TextureBinding|
+                wgpu::TextureUsage::CopySrc,.size=soft.size,.format=soft.format};
+            soft.texture=gpu::g_device.CreateTexture(&d);soft.view=soft.texture.CreateView();soft.sampler=target.sampler;
+        }
+        // A quarter of a game pixel to each side, but at least one of ours.
+        float info[20]{amount,std::max(1.f,float(kx)/4),std::max(1.f,float(ky)/4),0};
+        for(uint32_t n=0;n<h.bar_count && n<4;++n)for(int k=0;k<4;++k)info[4+n*4+uint32_t(k)]=h.bars[n][k]*float(k&1?ky:kx);
+        gpu::g_queue.WriteBuffer(soft_info,0,info,sizeof info);
+        const std::array entries{wgpu::BindGroupEntry{.binding=0,.textureView=target.view},wgpu::BindGroupEntry{.binding=1,.buffer=soft_info,.size=80},
+            wgpu::BindGroupEntry{.binding=2,.sampler=target.sampler}};
+        const wgpu::BindGroupDescriptor bd{.layout=soft_pipeline.GetBindGroupLayout(0),.entryCount=entries.size(),.entries=entries.data()};
+        const std::array on{wgpu::RenderPassColorAttachment{.view=soft.view,.loadOp=wgpu::LoadOp::Clear,.storeOp=wgpu::StoreOp::Store,.clearValue={0,0,0,1}}};
+        const wgpu::RenderPassDescriptor rd{.label="Easy on the Eyes softening",.colorAttachmentCount=1,.colorAttachments=on.data()};
+        auto pass=encoder.BeginRenderPass(&rd);pass.SetPipeline(soft_pipeline);pass.SetBindGroup(0,gpu::g_device.CreateBindGroup(&bd));pass.Draw(3);pass.End();
+        result=&soft;
+    }
     void prepare() {
         if(pipeline)return;
         wgpu::ShaderSourceWGSL source{};source.code=shader;
@@ -167,7 +223,7 @@ struct Drawer {
         gpu::g_queue.WriteBuffer(sheet_place,0,&one,sizeof one);gpu::g_queue.WriteBuffer(sheet_info,0,info,sizeof info);
         const std::array entries{wgpu::BindGroupEntry{.binding=0,.textureView=sheet.CreateView()},wgpu::BindGroupEntry{.binding=1,.buffer=sheet_info,.size=32}};
         const wgpu::BindGroupDescriptor bd{.layout=pipeline.GetBindGroupLayout(0),.entryCount=entries.size(),.entries=entries.data()};
-        const std::array on{wgpu::RenderPassColorAttachment{.view=target.view,.loadOp=wgpu::LoadOp::Load,.storeOp=wgpu::StoreOp::Store}};
+        const std::array on{wgpu::RenderPassColorAttachment{.view=result->view,.loadOp=wgpu::LoadOp::Load,.storeOp=wgpu::StoreOp::Store}};
         const wgpu::RenderPassDescriptor rd{.label="Easy on the Eyes list",.colorAttachmentCount=1,.colorAttachments=on.data()};
         auto pass=encoder.BeginRenderPass(&rd);pass.SetPipeline(pipeline);pass.SetBindGroup(0,gpu::g_device.CreateBindGroup(&bd));
         pass.SetVertexBuffer(0,sheet_place);pass.Draw(4,1);pass.End();
@@ -231,7 +287,11 @@ struct Drawer {
         auto pass=encoder.BeginRenderPass(&rd);
         pass.SetPipeline(pipeline);pass.SetBindGroup(0,group);pass.SetVertexBuffer(0,instances);
         if(!list.empty())pass.Draw(4,uint32_t(list.size()));
-        pass.End();
+        pass.End();result=&target;
+        // At 60 pictures moving things are not softer than still ones in this way: nothing to match.
+        const int n_now=pictures.load();const float amount=n_now/apart(std::max(n_now,1))<2?0.f:float(softening.load())/100.f*(h.still_before+(h.still-h.still_before)*phase);
+        if(motion)std::fprintf(motion,"B %.4f\n",double(amount));
+        if(amount>0.004f)soften(encoder,h,amount);
         std::shared_ptr<const Panel> list_now;{std::lock_guard lock(panel_mutex);list_now=panel;}
         if(list_now)draw_panel(encoder,*list_now);
     }
@@ -250,7 +310,7 @@ void show(wgpu::CommandEncoder& encoder,const Picture& picture,const std::functi
     pace().part(Pace::GAME);
     if(!drawer)drawer=new Drawer;
     drawer->draw(encoder,picture,phase);
-    gpu::set_present_source_override(&drawer->target);
+    gpu::set_present_source_override(drawer->result);
     pace().part(Pace::DRAW);
     // Our texture has whole-number pixels; on the screen it takes the shape of the original's.
     const bool fill=SDL_GetHintBoolean("GCNLLR_GX_FILL_WINDOW",false);
@@ -263,7 +323,7 @@ void show(wgpu::CommandEncoder& encoder,const Picture& picture,const std::functi
 void show_next() {
     auto& r=rest();const int i=r.next++;
     auto encoder=gpu::g_device.CreateCommandEncoder();
-    show(encoder,*r.picture,r.callback,float(i)/float(r.count),r.width,r.height);
+    show(encoder,*r.picture,r.callback,phase_of(i,r.count),r.width,r.height);
     if(r.next>r.count){r.picture=nullptr;r.callback=nullptr;r.next=r.count=0;}
 }
 void tick() {
@@ -300,7 +360,7 @@ bool present(wgpu::CommandEncoder& first,const std::function<void(wgpu::CommandE
     gcnllr::display_aspect::apply_dimensions(width,height);
     while(width>65535 || height>65535){width/=2;height/=2;}
     if(fresh) {
-        show(first,*picture,callback,1.f/float(n),width,height);
+        show(first,*picture,callback,phase_of(1,n),width,height);
         if(n>1){auto& r=rest();r.picture=picture;r.callback=callback;r.next=2;r.count=n;r.start=start;r.width=width;r.height=height;}
         pace().step(Clock::now(),n,hz,true);
         return true;
@@ -354,6 +414,9 @@ extern "C" EOTE_EXPORT int eote_step_wait(void) {
     return 1;
 }
 // The list of save states: place 0 in the middle, 1 a note near the bottom. Nothing = away.
+extern "C" EOTE_EXPORT void eote_rate_set(int pictures){eote::wanted=pictures;}
+extern "C" EOTE_EXPORT int eote_rate_most(void){return eote::pictures.load()*60;}
+extern "C" EOTE_EXPORT void eote_soften_set(int percent){eote::softening=std::clamp(percent,0,100);}
 extern "C" EOTE_EXPORT int eote_panel_set(const uint32_t* pixels,uint32_t width,uint32_t height,int place) {
     std::shared_ptr<eote::Panel> p;
     if(pixels && width && height && width<=1024 && height<=1024) {

@@ -254,7 +254,7 @@ bool give(WiiGx* g,const State& s) {
 // ---- what she sees ---------------------------------------------------------------
 using Panel=int(*)(const uint32_t*,uint32_t,uint32_t,int);
 struct Ui {
-    enum Wish {NONE,SAVE,LOAD,LIST};
+    enum Wish {NONE,SAVE,LOAD,LIST,COMFORT};
     Wish wish=NONE;int slot=1,wish_slot=1;   // the line in the list, and what was asked for
     int quick=1;              // L2 and R2: the slot used last, never the undo
     unsigned wish_left=0;bool open=false;
@@ -295,11 +295,60 @@ bool draw_list() {
     lines.push_back({"Circle / Esc    close",0xa0a8b8,12,y+32,false});
     return draw(lines,208,y+50,0);
 }
-enum : uint32_t {UP=1,DOWN=2,DO_LOAD=4,DO_SAVE=8,CLOSE=16,LIST=32,KEY_SAVE=64,KEY_LOAD=128};
+// ---- the comfort box, kept in comfort.cfg ----
+struct Choice {const char* name;int value;};
+struct Row {const char* title;const char* key;const char* test;std::vector<Choice> choices;int now;};
+enum {CAMERA,SHAKE,SOFTEN,PICTURES,ROWS};
+struct Comfort {
+    Row rows[ROWS]={{"Camera","camera","EOTE_CAMERA",{{"As the game",1},{"Soft",4},{"Gentle",8}},2},
+        {"Screen shake","shake","EOTE_SHAKE",{{"Off",0},{"As the game",1}},0},
+        {"Still softening","soften","EOTE_SOFTEN",{{"Off",0},{"Light",40},{"Medium",55},{"Strong",70}},2},
+        {"Pictures a second","pictures","EOTE_PICTURES",{{"60",60},{"120",120},{"240",0}},2}};
+    int row=0;bool known=false;void (*soften)(int)=nullptr;void (*rate)(int)=nullptr;int (*most)()=nullptr;
+    int value(int n)const{return rows[n].choices[size_t(rows[n].now)].value;}
+} comfort;
+void comfort_apply() {
+    eote_scene_camera(comfort.value(CAMERA));eote_scene_shake(comfort.value(SHAKE));
+    if(comfort.soften)comfort.soften(comfort.value(SOFTEN));
+    if(comfort.rate)comfort.rate(comfort.value(PICTURES));
+}
+fs::path comfort_file(){return folder().parent_path()/"comfort.cfg";}
+void comfort_pick(Row& row,int value){for(size_t n=0;n<row.choices.size();++n)if(row.choices[n].value==value)row.now=int(n);}
+void comfort_read() {
+    std::ifstream in(comfort_file());std::string word;int value=0;comfort.known=bool(in);
+    while(in>>word>>value)for(auto& row:comfort.rows)if(word==row.key)comfort_pick(row,value);
+    for(auto& row:comfort.rows)if(const char* v=std::getenv(row.test))comfort_pick(row,std::atoi(v));    // tests, for one run
+}
+void comfort_write(){std::ofstream out(comfort_file());for(int n=0;n<ROWS;++n)out<<comfort.rows[n].key<<' '<<comfort.value(n)<<'\n';comfort.known=true;}
+int comfort_most(){const int m=comfort.most?comfort.most():0;return m>0?m:60;}
+bool draw_comfort() {
+    std::vector<Line> lines{{"COMFORT",0xd8dce4,12,10,false}};const int most=comfort_most(),want=comfort.value(PICTURES),shown=want && want<most?want:most;
+    for(int n=0;n<ROWS;++n) {
+        const auto& row=comfort.rows[n];const int y=34+n*18;std::string text=row.choices[size_t(row.now)].name;uint32_t color=0x90e090;
+        if(n==PICTURES){text=std::to_string(shown);if(most==60)color=0x909aa8;}
+        if(n==SOFTEN && shown<=60){text="Not at 60";color=0x909aa8;}
+        lines.push_back({row.title,0xd8dce4,16,y,comfort.row==n});lines.push_back({"< "+text+" >",color,168,y,false});
+    }
+    const int y=34+ROWS*18+6;
+    lines.push_back({"Up / Down       choose",0xa0a8b8,12,y,false});lines.push_back({"Left / Right    change",0xa0a8b8,12,y+12,false});lines.push_back({"Circle / Esc    close",0xa0a8b8,12,y+24,false});
+    return draw(lines,296,y+42,1);
+}
+void comfort_change(int way) {
+    auto& row=comfort.rows[comfort.row];const int last=int(row.choices.size())-1,most=comfort_most();
+    if(comfort.row==PICTURES) {
+        // Only what this screen can show evenly.
+        int n=row.now;if(row.choices[size_t(n)].value>=most)n=last;
+        for(n+=way;n>=0 && n<last && (row.choices[size_t(n)].value>=most || most%row.choices[size_t(n)].value);)n+=way;
+        if(n>=0 && n<=last)row.now=n;
+    } else row.now=std::clamp(row.now+way,0,last);
+    comfort_apply();draw_comfort();
+}
+enum : uint32_t {LEFT=256,RIGHT=512,COMFORT=1024,UP=1,DOWN=2,DO_LOAD=4,DO_SAVE=8,CLOSE=16,LIST=32,KEY_SAVE=64,KEY_LOAD=128};
 uint32_t buttons() {
     uint32_t b=0;if(!SDL_GetKeyboardFocus())return 0;
     int count=0;const bool* k=SDL_GetKeyboardState(&count);const auto key=[&](SDL_Scancode c){return k && int(c)<count && k[c];};
-    if(key(SDL_SCANCODE_F5))b|=KEY_SAVE;if(key(SDL_SCANCODE_F6))b|=KEY_LOAD;if(key(SDL_SCANCODE_F7))b|=LIST;
+    if(key(SDL_SCANCODE_F5))b|=KEY_SAVE;if(key(SDL_SCANCODE_F6))b|=KEY_LOAD;if(key(SDL_SCANCODE_F7))b|=LIST;if(key(SDL_SCANCODE_F8))b|=COMFORT;
+    if(key(SDL_SCANCODE_LEFT))b|=LEFT;if(key(SDL_SCANCODE_RIGHT))b|=RIGHT;
     if(key(SDL_SCANCODE_UP))b|=UP;if(key(SDL_SCANCODE_DOWN))b|=DOWN;if(key(SDL_SCANCODE_RETURN))b|=DO_LOAD;if(key(SDL_SCANCODE_S))b|=DO_SAVE;if(key(SDL_SCANCODE_ESCAPE))b|=CLOSE;
     int pads=0;SDL_JoystickID* ids=SDL_GetGamepads(&pads);
     for(int n=0;n<pads;++n)if(SDL_Gamepad* p=SDL_GetGamepadFromID(ids[n])) {
@@ -307,6 +356,9 @@ uint32_t buttons() {
         if(SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)>20000)b|=KEY_SAVE;
         if(SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)>20000)b|=KEY_LOAD;
         if(held(SDL_GAMEPAD_BUTTON_TOUCHPAD) || held(SDL_GAMEPAD_BUTTON_RIGHT_STICK))b|=LIST;
+        if(held(SDL_GAMEPAD_BUTTON_LEFT_STICK))b|=COMFORT;
+        if(held(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_LEFTX)<-20000)b|=LEFT;
+        if(held(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_LEFTX)>20000)b|=RIGHT;
         if(held(SDL_GAMEPAD_BUTTON_DPAD_UP) || SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_LEFTY)<-20000)b|=UP;
         if(held(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || SDL_GetGamepadAxis(p,SDL_GAMEPAD_AXIS_LEFTY)>20000)b|=DOWN;
         if(held(SDL_GAMEPAD_BUTTON_SOUTH))b|=DO_LOAD;if(held(SDL_GAMEPAD_BUTTON_WEST))b|=DO_SAVE;if(held(SDL_GAMEPAD_BUTTON_EAST))b|=CLOSE;
@@ -351,8 +403,8 @@ void act(WiiGx* g) {
     write_behind(now,kUndo);
 }
 // The list. The game stands still meanwhile.
-bool list(WiiGx* g,bool (*show)(WiiGx*)) {
-    ui.note_left=0;if(!draw_list())return true;      // nothing to see: do not stop the game
+bool list(WiiGx* g,bool (*show)(WiiGx*),bool easy) {
+    ui.note_left=0;if(!(easy?draw_comfort():draw_list()))return true;      // nothing to see: do not stop the game
     bool stay=true;
     while(stay) {
         if(g->api->service && !g->api->service())return false;
@@ -360,6 +412,14 @@ bool list(WiiGx* g,bool (*show)(WiiGx*)) {
         if(!show(g))return false;
         wii_pacing_on_field(&g->machine->pacing,1001.0/60000.0);
         const uint32_t now=buttons(),pressed=now&~ui.before;ui.before=now;
+        if(easy) {
+            if(pressed&UP)comfort.row=(comfort.row+ROWS-1)%ROWS;
+            if(pressed&DOWN)comfort.row=(comfort.row+1)%ROWS;
+            if(pressed&(UP|DOWN))draw_comfort();
+            if(pressed&(LEFT|RIGHT))comfort_change(pressed&RIGHT?1:-1);
+            if(pressed&(CLOSE|COMFORT|DO_LOAD)){hide(g);comfort_write();stay=false;}
+            continue;
+        }
         const int row=ui.slot==kUndo?kSlots+1:ui.slot;int next=row;
         if(pressed&UP)next=row>1?row-1:kSlots+1;if(pressed&DOWN)next=row<=kSlots?row+1:1;
         if(next!=row){ui.slot=next>kSlots?kUndo:next;draw_list();}
@@ -375,7 +435,7 @@ extern "C" bool eote_states_tick(WiiGx* g,bool (*show)(WiiGx*)) {
     if(!g->visible || !g->machine || g->quit)return true;
     if(ui.wish!=Ui::NONE) {
         if(const char* why=busy(g)){if(!ui.wish_left){ui.wish=Ui::NONE;std::fprintf(stderr,"[state] not now: %s\n",why);note("Not possible here, try again");}}
-        else if(ui.wish==Ui::LIST){ui.wish=Ui::NONE;if(!list(g,show))return false;}
+        else if(ui.wish==Ui::LIST || ui.wish==Ui::COMFORT){const bool easy=ui.wish==Ui::COMFORT;ui.wish=Ui::NONE;if(!list(g,show,easy))return false;}
         else act(g);
     }
     static const bool test=std::getenv("EOTE_STATE_TEST")!=nullptr;
@@ -387,7 +447,12 @@ extern "C" bool eote_states_tick(WiiGx* g,bool (*show)(WiiGx*)) {
     ui.field=g->machine->fields;if(ui.wish_left)--ui.wish_left;
     if(!ui.looked) {
         ui.looked=true;ui.panel=reinterpret_cast<Panel>(eote_library_symbol(g,"eote_panel_set"));
+        comfort.soften=reinterpret_cast<void (*)(int)>(eote_library_symbol(g,"eote_soften_set"));
+        comfort.rate=reinterpret_cast<void (*)(int)>(eote_library_symbol(g,"eote_rate_set"));comfort.most=reinterpret_cast<int (*)()>(eote_library_symbol(g,"eote_rate_most"));
+        comfort_read();comfort_apply();
     }
+    // Until the box has been used once, say where it is.
+    static unsigned hello=0;if(!comfort.known && ui.panel && hello<400 && ++hello==400 && !ui.note_left)note("Comfort menu: left stick click or F8");
     if(ui.note_left && !--ui.note_left)hide(g);
     if(!ui.warm) {
         ui.warm=true;int64_t newest=0;
@@ -401,5 +466,6 @@ extern "C" bool eote_states_tick(WiiGx* g,bool (*show)(WiiGx*)) {
     if(pressed&KEY_SAVE)wish(Ui::SAVE,ui.quick);
     else if(pressed&KEY_LOAD)wish(Ui::LOAD,ui.quick);
     else if((pressed&LIST) && ui.panel){ui.wish=Ui::LIST;ui.wish_left=180;}
+    else if((pressed&COMFORT) && ui.panel){ui.wish=Ui::COMFORT;ui.wish_left=180;}
     return true;
 }
