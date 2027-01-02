@@ -19,7 +19,7 @@ struct EoteState {
     uint64_t step{};uint32_t scene{~0u};
     bool camera{};int32_t camera_x{},camera_y{};
     bool follow{};int32_t whole_x{};
-    bool slide{},edges{};int ground_y{},ground_x{};
+    bool slide{},edges{};int trim{};int ground_y{},ground_x{};
     std::vector<uint32_t> atlas=std::vector<uint32_t>(EOTE_ATLAS_WIDTH*EOTE_ATLAS_ROWS);
     std::vector<EoteQuad> quads;
     uint32_t sky{};                        // the background color the game asked for
@@ -114,7 +114,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
     else{out.clip0=0;out.clip1=float(width);}
     // While rooms slide, two are in the picture. Each keeps its own width; the
     // original takes the width of one for both, and changes it half way.
-    int below=0;eote.edges=false;
+    int below=0;eote.edges=false;eote.trim=0;
     const auto edges=[&](const Layer& l,int x,int y,float& c0,float& c1) {
         const auto one=camera_room(r,l.world_layout,l.world_width,l.world_height,x,y);
         c0=std::min(float(left+int64_t(one.minimum-one.origin)),float(left));
@@ -159,7 +159,7 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             if(l.mode)for(unsigned y=0;y<224;++y)std::fprintf(rows," %d",l.mode==2?vs[y]:us[y]);std::fputc('\n',rows);}
         // Stars: 16 rows above and 16 below, 3 lines each, every row with its own
         // speed. The lines get whole pixels; the true places stand in a list.
-        std::array<uint16_t,32> star{};bool stars=eote.scene==0x0401 && l.mode==3 && l.width==256;
+        std::array<uint16_t,32> star{};bool stars=(eote.scene==0x0401 || eote.scene==0x0601) && l.mode==3 && l.width==256;
         const auto star_line=[](unsigned n){return (n<16?16u:160u-48u)+n*3;};
         const auto star_row=[](unsigned y)->int{return y>=16 && y<64?int(y-16)/3:y>=160 && y<208?int(y-160)/3+16:-1;};
         for(unsigned n=0;stars && n<32;++n) {
@@ -169,6 +169,60 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
         if(stars)++eote.stars;
         const bool stars_known=known && stars && past.stars;
         const bool lines=l.mode!=0;const int pad_y=lines?0:eote_pad;
+        // Story and "new weapon" screens are 256 wide, and the strips beside them begin
+        // the same row again: a wall goes on that way, but a line of text or a lone
+        // figure stood there twice. Cut the screen into blocks between empty rows. A
+        // block whose two ends are plain is complete: beside it its ends go on.
+        std::array<bool,28> alone{},lone{};std::array<int,28> over{};
+        if(!ground && !centered && !finite && l.width==256 && !l.world_grid) {
+            enum:uint8_t {EMPTY,PLAIN,OPEN};std::array<uint8_t,28> kind{};std::array<bool,28> sloped{};constexpr int most_over=16;
+            for(unsigned n=0;n<28;++n) {
+                const unsigned v=(lines?vs[n*8]:l.v)+n*8;bool straight=!(v&7);
+                for(unsigned y=n*8;lines && y<n*8+8;++y)straight&=!(us[y]&255) && vs[y]==vs[n*8];
+                if(!lines)straight&=!(l.u&255);
+                // Stars pass through their start now and then. They are never text.
+                if(l.mode && (eote.scene==0x0401 || eote.scene==0x0601) && ((n>=2 && n<8) || (n>=20 && n<26)))straight=false;
+                if(!straight){kind[n]=OPEN;sloped[n]=true;continue;}
+                const unsigned row=(v&(l.height-1))/8,map=(row/32)*1024+(row&31)*32;
+                // 0..15: a tile line of one color; 16: more than one.
+                const auto line=[&](unsigned column,unsigned y)->unsigned {
+                    const auto item=half(l.map_data,(map+column)*2);
+                    const auto* d=l.tile_data+((item>>11)*32+((item>>6)&31))*32+((item&16)?7-y:y)*4;
+                    for(unsigned x=1;x<4;++x)if(d[x]!=d[0])return 0x1000;
+                    return (d[0]>>4)!=(d[0]&15)?0x1000u:(d[0]&15)?unsigned(item&15)*16+(d[0]&15):0u;
+                };
+                bool plain=true,empty=true;
+                for(unsigned y=0;y<8;++y) {
+                    const auto first=line(0,y),last=line(31,y);plain&=first!=0x1000 && last!=0x1000;
+                    for(unsigned c=0;empty && c<32;++c)empty=line(c,y)==first && first!=0x1000;
+                }
+                kind[n]=!plain?OPEN:empty?EMPTY:PLAIN;
+            }
+            for(unsigned n=0;n<28;) {
+                if(kind[n]==EMPTY){++n;continue;}
+                unsigned end=n;bool whole=true;for(;end<28 && kind[end]!=EMPTY;++end)whole&=kind[end]==PLAIN;
+                // Lone figures: one end is empty, so nothing goes on there. One that reaches
+                // a few pixels over the edge has them at the other end of the row: put
+                // them back beside it, and nothing else.
+                int beyond=0;bool figure=false;bool straight=!whole;for(unsigned m=n;m<end;++m)straight&=!sloped[m];
+                if(straight) {
+                    const auto blank=[&](unsigned x) {
+                        for(unsigned y=n*8;y<end*8;++y) {
+                            const unsigned v=((lines?vs[y]:l.v)+y)&(l.height-1);
+                            const auto item=half(l.map_data,((v/256)*1024+((v%256)/8)*32+x/8)*2);
+                            const unsigned c=(item&32)?7-(x&7):x&7,b=(l.tile_data+((item>>11)*32+((item>>6)&31))*32+((item&16)?7-(v&7):(v&7))*4)[c/2];
+                            if((c&1)?b&15:b>>4)return false;
+                        }
+                        return true;
+                    };
+                    constexpr unsigned most=most_over;unsigned a=0,b=0;
+                    while(a<=most && !blank(a))++a;
+                    while(b<=most && !blank(255-b))++b;
+                    figure=a<=most || b<=most;if(b>most && figure)beyond=int(a);else if(a>most && figure)beyond=-int(b);
+                }
+                for(;n<end;++n){if(whole)alone[n]=eote.edges=true;if(figure){lone[n]=eote.edges=true;over[n]=beyond;if(beyond)eote.trim=most_over;}}
+            }
+        }
         const unsigned w=width+2*eote_pad,h=224+2*pad_y;unsigned au,av;
         if(!eote_place(w,h,au,av))return false;
         bool any=false;
@@ -176,8 +230,11 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
             auto* row=eote.atlas.data()+size_t(av+unsigned(y+pad_y))*EOTE_ATLAS_WIDTH+au;
             std::fill(row,row+w,0u);
             const unsigned u=lines?us[unsigned(y)]:l.u,v=((lines?vs[unsigned(y)]:l.v)+unsigned(y))&(l.height-1);
+            const bool shut=finite || (y>=0 && y<224 && alone[unsigned(y)/8]);
+            const bool single=y>=0 && y<224 && lone[unsigned(y)/8];const int reach=single?over[unsigned(y)/8]:0;
+            const auto hidden=[&](int c){return c<reach || c>=256+reach;};
             for(int x=-eote_pad;x<int(width)+eote_pad;) {
-                const int column=finite?std::clamp(x-left,0,255):x-left;
+                const int column=shut?std::clamp(x-left,0,255):x-left;
                 unsigned sx=(u+unsigned(column))&(l.width-1),sy=v;uint16_t item;
                 const bool inside=column>=0 && column<256 && y>=0 && y<224;
                 if(l.world_grid && !inside) {
@@ -189,14 +246,14 @@ bool eote_build(const Reader& r,unsigned width,const WiiMm9MarginSprite* margins
                 } else {
                     const unsigned tile=((v/256)*(l.width/256)+sx/256)*1024+((v%256)/8)*32+(sx%256)/8;item=half(l.map_data,tile*2);
                 }
-                const bool edge=finite && (x<left || x>=left+256);
+                const bool edge=shut && (x<left || x>=left+256);
                 int stop=x<left?left:x<left+256?left+256:int(width)+eote_pad;
                 const int span=std::min(stop-x,edge?stop-x:int(8u-(sx&7)));
                 const unsigned tx=(item>>6)&31,ty=item>>11,row_in=(item&16)?7-(sy&7):(sy&7);
                 const auto* pixels=l.tile_data+(ty*32+tx)*32+row_in*4;const uint16_t* colors=nullptr;
                 for(int n=0;n<span;++n) {
                     const unsigned c=(sx&7)+(edge?0u:unsigned(n)),p=(item&32)?7-c:c,b=pixels[p/2],i=(p&1)?b&15:b>>4;
-                    if(!i)continue;
+                    if(!i || (single && hidden(column+n)))continue;
                     if(!colors)colors=background.table(item&15);
                     row[x+eote_pad+n]=eote_rgba(colors[i]);any=true;
                 }
@@ -334,10 +391,10 @@ unsigned eote_differs(const uint8_t* author) {
         const auto c=eote.atlas[size_t(q.v+y)*EOTE_ATLAS_WIDTH+q.u+unsigned(x)];if(c)image[size_t(Y)*s.width+unsigned(X)]=c;
     }
     unsigned wrong=0;
-    // While two rooms slide, the edges beside the original 256 columns differ on purpose.
+    // While two rooms slide, and beside text, the edges beside the original 256 columns differ on purpose.
     const int inner=int(s.width-256)/2;
     for(size_t n=0;n<image.size();++n) {
-        if(eote.edges){const int x=int(n%s.width);if(x<inner || x>=inner+256)continue;}
+        if(eote.edges){const int x=int(n%s.width);if(x<inner+eote.trim || x>=inner+256-eote.trim)continue;}
         uint32_t a;std::memcpy(&a,author+n*4,4);if((a&0xffffff)!=(image[n]&0xffffff))++wrong;
     }
     return wrong;
@@ -353,6 +410,10 @@ extern "C" void eote_scene_mark(WiiMm9Memory memory,uint32_t object,uint32_t cam
     }catch(const std::exception&){}
 }
 extern "C" void eote_scene_reset(void){eote.marks.clear();}
+// After a loaded state nothing was anywhere a step ago.
+extern "C" void eote_scene_loaded(void) {
+    eote.marks.clear();eote.past.clear();eote.layers={};eote.scene=~0u;eote.camera=eote.follow=eote.slide=false;
+}
 extern "C" const EoteScene* eote_scene_build(WiiMm9Memory memory,uint32_t width,const WiiMm9ViewLayout* layout,
                                              const uint8_t* author,int check) {
     try {
